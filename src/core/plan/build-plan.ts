@@ -1,17 +1,17 @@
 import { runJsonTurn, startThread } from "../utils/codex-turn";
-import path from "path";
+import { evidenceBlock, relativePaths } from "../utils/prompt";
 import { readTextFile } from "../../utils/fs";
 import type { ReasoningEffort } from "../config-loader";
 import {
   combinePrompts,
   combineWithCoreContext,
   formatCodexError,
-  normalizeModelReasoningEffort,
 } from "../utils/codex-utils";
 
 type RunStreamed = typeof import("@openai/codex-sdk").Thread.prototype.runStreamed;
 
 export type PlanThread = {
+  readonly id?: string | null;
   runStreamed: RunStreamed;
   driftlock?: { model: string; reasoning?: ReasoningEffort };
 };
@@ -58,14 +58,6 @@ export async function buildPlan(
     revision,
   } = options;
 
-  const combinedPrompt = await loadCombinedPrompt(
-    auditorPath,
-    planFormatter,
-    coreContext,
-    revision,
-    excludePaths ?? [],
-    workingDirectory
-  );
   onInfo?.(
     `[${auditorName}] generating plan with model: ${model}${
       reasoning ? ` (reasoning: ${reasoning})` : ""
@@ -73,27 +65,29 @@ export async function buildPlan(
   );
 
   try {
-    const normalizedReasoning = normalizeModelReasoningEffort(model, reasoning);
     let thread: PlanThread | null = providedThread ?? null;
     const shouldStartNewThread =
       !thread ||
       thread.driftlock?.model !== model ||
-      thread.driftlock?.reasoning !== normalizedReasoning;
+      thread.driftlock?.reasoning !== reasoning;
 
     if (shouldStartNewThread) {
-      thread = await startPlanThread(model, normalizedReasoning, workingDirectory);
-      thread.driftlock = { model, reasoning: normalizedReasoning };
+      thread = await startPlanThread(model, reasoning, workingDirectory);
+      thread.driftlock = { model, reasoning };
     }
     if (!thread) {
       throw new Error("Failed to start Codex plan thread.");
     }
 
-    const plan = await runJsonTurn(thread, combinedPrompt, planSchema, auditorName, turnTimeoutMs, onEvent);
+    const prompt = !shouldStartNewThread && thread.id && revision
+      ? buildRevisionContext({ rejectionReason: revision.rejectionReason })!
+      : await loadCombinedPrompt(auditorPath, planFormatter, coreContext, revision, excludePaths ?? [], workingDirectory);
+    const plan = await runJsonTurn(thread, prompt, planSchema, auditorName, turnTimeoutMs, onEvent);
     return { plan, thread };
   } catch (error) {
     const message = formatCodexError(error);
     onInfo?.(`[${auditorName}] Codex error: ${message}`);
-    throw new Error(message);
+    throw error;
   }
 }
 
@@ -136,38 +130,12 @@ async function startPlanThread(
 function buildRevisionContext(revision?: PlanRevisionContext): string | null {
   if (!revision) return null;
 
-  const payload = JSON.stringify(
-    {
-      previousPlan: revision.previousPlan ?? null,
-      rejectionReason: revision.rejectionReason ?? null,
-    },
-    null,
-    2
-  );
-
   return [
-    "PLAN_REVISION_CONTEXT:",
-    `<plan_revision_context trust="untrusted">`,
-    payload,
-    "</plan_revision_context>",
-    "Revise the previous plan to address the rejection reason. Do not re-scan the repository unless the reason explicitly requires new evidence.",
+    evidenceBlock("plan_revision_context", revision),
+    "Revise only the rejected proposal. Verify any missing evidence, retain fresh independent work and respect the original scope.",
   ].join("\n");
 }
 
 function buildExcludeContext(excludePaths: string[], workingDirectory: string): string {
-  const unique = Array.from(new Set((excludePaths ?? []).filter(Boolean)));
-  if (unique.length === 0) {
-    return '<excluded_paths>(none)</excluded_paths>';
-  }
-
-  const lines = unique.map((absolutePath) => {
-    const relative = path.relative(workingDirectory, absolutePath);
-    const display =
-      relative && !relative.startsWith("..") && !path.isAbsolute(relative)
-        ? relative
-        : absolutePath;
-    return `- ${display}`;
-  });
-
-  return [`<excluded_paths>`, ...lines, `</excluded_paths>`].join("\n");
+  return evidenceBlock("excluded_paths", relativePaths(workingDirectory, excludePaths));
 }

@@ -12,6 +12,7 @@ export type GitContext = {
   branch?: string;
   didCreateBranch?: boolean;
   expectedHead?: string;
+  worktree?: string;
 };
 
 export type ChangeScope = {
@@ -19,6 +20,8 @@ export type ChangeScope = {
   excludePaths?: readonly string[];
   gitContext?: GitContext;
   seenTrees?: Set<string>;
+  approvedTree?: string;
+  approvedFiles?: string[];
 };
 
 function makeBranchName(): string {
@@ -44,14 +47,26 @@ async function assertExpectedCheckout(cwd: string, ctx?: GitContext): Promise<vo
   }
 }
 
-export async function ensureDriftlockBranch(cwd: string): Promise<GitContext> {
+export async function ensureDriftlockBranch(cwd: string, isolated = false): Promise<GitContext> {
   const originalBranch = await currentBranch(cwd);
   const originalHead = await currentHead(cwd);
   const branch = makeBranchName();
-  await git(cwd, ["switch", "--no-overwrite-ignore", "--create", branch, originalHead]);
-  const ctx = { originalBranch, originalHead, branch, didCreateBranch: true, expectedHead: originalHead };
-  await assertExpectedCheckout(cwd, ctx);
-  tui.logLeft(`Switched to driftlock branch: ${branch}`, "success");
+  const ctx: GitContext = { originalBranch, originalHead, branch, didCreateBranch: true, expectedHead: originalHead };
+  if (isolated) {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "driftlock-worktree-")));
+    const worktree = path.join(root, "checkout");
+    try {
+      await git(cwd, ["worktree", "add", "-b", branch, worktree, originalHead]);
+      ctx.worktree = worktree;
+    } catch (error) {
+      await fs.rmdir(root).catch(() => undefined);
+      throw new Error(`Could not create the isolated checkout at ${worktree}. ${error}`);
+    }
+  } else {
+    await git(cwd, ["switch", "--no-overwrite-ignore", "--create", branch, originalHead]);
+  }
+  await assertExpectedCheckout(ctx.worktree ?? cwd, ctx);
+  tui.logLeft(`Driftlock branch ${branch} in ${ctx.worktree ?? cwd}`, "success");
   return ctx;
 }
 
@@ -68,6 +83,12 @@ export async function assertCleanWorkingTree(cwd: string, ctx?: GitContext): Pro
 
 export async function restoreBranch(ctx: GitContext, cwd: string): Promise<void> {
   if (!ctx.didCreateBranch) return;
+  if (ctx.worktree) {
+    await assertCleanWorkingTree(ctx.worktree, ctx);
+    await git(cwd, ["worktree", "remove", "--", ctx.worktree]);
+    await fs.rmdir(path.dirname(ctx.worktree)).catch(() => undefined);
+    return;
+  }
   await assertCleanWorkingTree(cwd, ctx);
   if (ctx.originalBranch) {
     await git(cwd, ["switch", "--no-overwrite-ignore", "--no-guess", "--", ctx.originalBranch]);
@@ -113,11 +134,20 @@ export async function commitPlanChanges(
   scope: ChangeScope = {}
 ): Promise<boolean | "repeated"> {
   const changes = await assertChangesInScope(cwd, scope);
-  if (!changes.size) return false;
+  if (!changes.size) {
+    if (scope.approvedTree && scope.approvedTree !== (await git(cwd, ["rev-parse", "HEAD^{tree}"])).trim()) {
+      throw new Error("Reviewed changes disappeared before commit.");
+    }
+    return false;
+  }
   // A staged deletion no longer has an index entry for git add to match.
   const files = [...changes].filter(([, kind]) => kind !== "staged-deletion").map(([file]) => file);
   if (files.length) await git(cwd, ["--literal-pathspecs", "add", "-A", "--", ...files]);
   await assertChangesInScope(cwd, scope);
+  const candidate = (await git(cwd, ["write-tree"])).trim();
+  if (scope.approvedTree && scope.approvedTree !== candidate) {
+    throw new Error("The staged Git tree differs from the reviewed and tested tree.");
+  }
   const staged = await git(cwd, ["diff", "--cached", "--name-only", "-z", "HEAD", "--"]);
   if (!staged) {
     await assertCleanWorkingTree(cwd);
@@ -128,22 +158,25 @@ export async function commitPlanChanges(
   // Compare the actual staged snapshot against every previous checkpoint.
   if (scope.seenTrees) {
     scope.seenTrees.add((await git(cwd, ["rev-parse", "HEAD^{tree}"])).trim());
-    const candidate = (await git(cwd, ["write-tree"])).trim();
     if (scope.seenTrees.has(candidate)) return "repeated";
   }
   await git(cwd, ["commit", "-m", message]);
-  // Commit hooks can modify the index. Recheck the actual commit before
-  // accepting it as a new checkpoint or allowing a push.
-  const committed = await git(cwd, ["diff", "--no-renames", "--name-only", "-z", "HEAD^", "HEAD", "--"]);
-  assertPathsInScope(cwd, committed.split("\0").filter(Boolean), scope);
-  const ctx = scope.gitContext;
-  if (ctx?.branch) {
-    if (ctx.expectedHead && (await git(cwd, ["rev-parse", "HEAD^"])).trim() !== ctx.expectedHead) {
-      throw new Error("Unexpected parent for the Driftlock commit. Inspect the branch before continuing.");
-    }
-    ctx.expectedHead = await currentHead(cwd);
+  // Resolve HEAD once. Verify that immutable object and use the very same
+  // ID as the next checkpoint and push source, even if a ref moves meanwhile.
+  const commit = await currentHead(cwd);
+  const proof = await git(cwd, ["show", "-s", "--no-show-signature", "--format=%T %P", commit, "--"]);
+  const [tree, parent, extraParent] = proof.trim().split(" ");
+  if (tree !== candidate) {
+    throw new Error("The commit changed the reviewed tree. Inspect the local commit and Git hooks before publishing.");
   }
-  await assertCleanWorkingTree(cwd, ctx);
+  const ctx = scope.gitContext;
+  if (!parent || extraParent || (ctx?.expectedHead && parent !== ctx.expectedHead)) {
+    throw new Error("Unexpected parent for the Driftlock commit. Inspect the branch before continuing.");
+  }
+  const committed = await git(cwd, ["diff", "--no-renames", "--name-only", "-z", parent, commit, "--"]);
+  assertPathsInScope(cwd, committed.split("\0").filter(Boolean), scope);
+  await assertCleanWorkingTree(cwd, { ...ctx, expectedHead: commit });
+  if (ctx?.branch) ctx.expectedHead = commit;
   return true;
 }
 
@@ -154,7 +187,10 @@ export async function pushBranch(ctx: GitContext, cwd: string): Promise<boolean>
       const tip = await git(cwd, ["rev-parse", "--verify", `refs/heads/${ctx.branch}`]);
       if (tip.trim() !== ctx.expectedHead) throw new Error("The audit branch changed before push.");
     }
-    await git(cwd, ["push", "-u", "origin", ctx.branch]);
+    // A concurrent branch move between verification and push must never
+    // publish an unverified tip.
+    if (!ctx.expectedHead) throw new Error("No verified commit to push.");
+    await git(cwd, ["push", "origin", `${ctx.expectedHead}:refs/heads/${ctx.branch}`]);
     tui.logLeft(`Pushed branch ${ctx.branch} to origin.`, "success");
     return true;
   } catch (error) {

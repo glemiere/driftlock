@@ -4,8 +4,8 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "valid": { "type": "boolean" },
-    "reason": { "type": "string" }
+    "verdict": { "type": "string", "enum": ["approved", "rejected", "insufficient_evidence"] },
+    "reason": { "type": "string", "minLength": 1 }
   },
-  "required": ["valid", "reason"]
+  "required": ["verdict", "reason"]
 }

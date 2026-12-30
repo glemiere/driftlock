@@ -1,8 +1,6 @@
 import { runJsonTurn, startThread } from "../utils/codex-turn";
-import {
-  formatCodexError,
-  normalizeModelReasoningEffort,
-} from "../utils/codex-utils";
+import { formatCodexError } from "../utils/codex-utils";
+import { evidenceBlock, redactDiagnostics } from "../utils/prompt";
 import { readJsonFile, readTextFile } from "../../utils/fs";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -11,10 +9,10 @@ import type { ReasoningEffort } from "../config-loader";
 
 export type TestFailureSummary = {
   summary: string;
-  failingTests?: string[];
-  failingFiles?: string[];
-  failureMessages?: string[];
-  rawSnippets?: string[];
+  failingTests: string[];
+  failingFiles: string[];
+  failureMessages: string[];
+  rawSnippets: string[];
 };
 
 export async function summarizeTestFailures(options: {
@@ -48,14 +46,16 @@ export async function summarizeTestFailures(options: {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "driftlock-test-failure-"));
     const stdoutPath = path.join(tmpDir, "stdout.txt");
     const stderrPath = path.join(tmpDir, "stderr.txt");
-    await fs.writeFile(stdoutPath, stdout || "", "utf8");
-    await fs.writeFile(stderrPath, stderr || "", "utf8");
+    const out = redactDiagnostics(stdout);
+    const err = redactDiagnostics(stderr);
+    await fs.writeFile(stdoutPath, out, "utf8");
+    await fs.writeFile(stderrPath, err, "utf8");
 
     const formatter = await readTextFile(formatterPath);
     const schema = (await readJsonFile(schemaPath)) as unknown;
     const thread = await startThread({
       model,
-      modelReasoningEffort: normalizeModelReasoningEffort(model, reasoning),
+      modelReasoningEffort: reasoning,
       workingDirectory,
       sandboxMode: "read-only",
       skipGitRepoCheck: true,
@@ -66,8 +66,8 @@ export async function summarizeTestFailures(options: {
       formatter,
       stdoutPath,
       stderrPath,
-      stdoutChars: stdout?.length ?? 0,
-      stderrChars: stderr?.length ?? 0,
+      stdoutChars: out.length,
+      stderrChars: err.length,
     });
 
     return await runJsonTurn<TestFailureSummary>(thread, prompt, schema, "test-failure-condenser", turnTimeoutMs, onEvent);
@@ -98,10 +98,7 @@ function buildPrompt(args: {
     "Raw test output is stored on disk to avoid blowing up the context window.",
     "Do NOT paste full logs into your response. Use targeted commands (rg/sed/head) to extract only what you need.",
     "",
-    '<test_output_files trust="untrusted">',
-    `stdoutFile: ${stdoutPath} (chars: ${stdoutChars})`,
-    `stderrFile: ${stderrPath} (chars: ${stderrChars})`,
-    "</test_output_files>",
+    evidenceBlock("test_output_files", { stdoutPath, stderrPath, stdoutChars, stderrChars }),
   ].join("\n");
   return `${formatter.trim()}\n\n${source}`;
 }

@@ -1,6 +1,5 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://example.com/plan.schema.json",
   "title": "Auditor Plan",
   "type": "object",
   "additionalProperties": false,
@@ -8,15 +7,36 @@
     "name": { "type": "string", "minLength": 1 },
     "plan": {
       "type": "array",
-      "minItems": 0,
       "maxItems": 3,
       "items": { "$ref": "#/$defs/planItem" }
     },
-    "noop": { "type": "boolean" },
-    "reason": { "type": "string" }
+    "disposition": { "type": "string", "enum": ["propose", "clean", "blocked", "insufficient_evidence"] },
+    "reason": { "type": "string", "minLength": 1 },
+    "inspected": {
+      "type": "array", "maxItems": 50,
+      "description": "Representative files actually inspected, as exact repository-relative paths.",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "skipped": {
+      "type": "array", "maxItems": 20,
+      "description": "Material gaps in coverage and why each was skipped.",
+      "items": { "type": "string", "minLength": 1 }
+    }
   },
-  "required": ["name", "plan", "noop", "reason"],
+  "required": ["name", "plan", "disposition", "reason", "inspected", "skipped"],
   "$defs": {
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "symbol": { "type": "string", "minLength": 1 },
+        "startLine": { "type": "integer", "minimum": 1 },
+        "endLine": { "type": "integer", "minimum": 1 },
+        "observation": { "type": "string", "minLength": 1 }
+      },
+      "required": ["path", "symbol", "startLine", "endLine", "observation"]
+    },
     "planItem": {
       "type": "object",
       "additionalProperties": false,
@@ -24,33 +44,28 @@
         "action": { "type": "string", "minLength": 1 },
         "why": { "type": "string", "minLength": 1 },
         "filesInvolved": {
-          "type": "array",
-          "minItems": 1,
+          "type": "array", "minItems": 1, "maxItems": 30,
           "items": { "type": "string", "minLength": 1 }
         },
         "steps": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 5,
+          "type": "array", "minItems": 1, "maxItems": 5,
           "items": { "type": "string", "minLength": 1 }
         },
         "supportiveEvidence": {
-          "type": "array",
-          "description": "Repository evidence with paths, line ranges and observations supporting the proposed change.",
-          "minItems": 1,
+          "type": "array", "minItems": 1, "maxItems": 10,
+          "items": { "$ref": "#/$defs/evidence" }
+        },
+        "acceptance": {
+          "type": "array", "minItems": 1, "maxItems": 5,
           "items": { "type": "string", "minLength": 1 }
         },
         "category": { "type": "string", "minLength": 1 },
+        "severity": { "type": "string", "enum": ["MINOR", "IMPORTANT", "CRITICAL"] },
         "risk": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] }
       },
       "required": [
-        "action",
-        "why",
-        "filesInvolved",
-        "steps",
-        "supportiveEvidence",
-        "category",
-        "risk"
+        "action", "why", "filesInvolved", "steps", "supportiveEvidence",
+        "category", "risk", "severity", "acceptance"
       ]
     }
   }

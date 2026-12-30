@@ -1,3 +1,4 @@
+import { proposal, clean, changed, approved } from "./contracts";
 import { jest } from "@jest/globals";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -10,7 +11,9 @@ import { startThread } from "../src/core/utils/codex-turn";
 import { readCodexRemaining } from "../src/core/utils/codex-limits";
 
 jest.setTimeout(90000);
-jest.mock("../src/core/utils/codex-limits", () => ({ readCodexRemaining: jest.fn() }));
+jest.mock("../src/core/utils/codex-limits", () => ({
+  readCodexRemaining: jest.fn(), readModels: async () => [], closeAccount: jest.fn(),
+}));
 jest.mock("../src/core/utils/codex-turn", () => ({
   ...jest.requireActual<typeof import("../src/core/utils/codex-turn")>("../src/core/utils/codex-turn"),
   startThread: jest.fn(),
@@ -55,17 +58,8 @@ afterEach(async () => {
   await fs.rm(dir, { recursive: true, force: true });
 });
 
-const plan = {
-  name: "Restore checks", noop: false, reason: "Unnecessary suppression",
-  plan: [{ action: "Remove suppression", category: "quality", why: "Preserve checks", risk: "LOW",
-    filesInvolved: ["app.ts"], supportiveEvidence: ["app.ts:1"], steps: ["Remove suppression in app.ts"] }],
-};
-
-const secondPlan = {
-  name: "Infer retry count", noop: false, reason: "Unnecessary any",
-  plan: [{ action: "Infer the retry count type", category: "quality", why: "Preserve numeric checks", risk: "LOW",
-    filesInvolved: ["config.ts"], supportiveEvidence: ["config.ts:1"], steps: ["Remove any in config.ts"] }],
-};
+const plan = proposal("app.ts", "Remove suppression");
+const secondPlan = proposal("config.ts", "Infer the retry count type");
 
 function simulateCodex(plans: (typeof plan)[]) {
   const output = jest.spyOn(console, "log").mockImplementation(() => {});
@@ -73,13 +67,13 @@ function simulateCodex(plans: (typeof plan)[]) {
   const prompts: string[] = [];
   const planningPrompts: string[] = [];
   const modes: string[] = [];
-  const noop = { name: "Done", noop: true, reason: "No issues remain", plan: [] };
+  const noop = clean("app.ts");
   let current: typeof plan = noop;
   jest.mocked(startThread).mockImplementation(async options => ({
     runStreamed: async (prompt: string, turn: { outputSchema: { title: string } }) => {
       prompts.push(prompt);
       modes.push(options.sandboxMode!);
-      let response: unknown = { valid: true, reason: "ok" };
+      let response: unknown = approved;
       if (turn.outputSchema.title === "Auditor Plan") {
         current = plans[planningPrompts.length] ?? noop;
         planningPrompts.push(prompt);
@@ -88,11 +82,11 @@ function simulateCodex(plans: (typeof plan)[]) {
       if (options.sandboxMode === "workspace-write") {
         const file = current.plan[0].filesInvolved[0];
         await fs.writeFile(file, file === "app.ts" ? "run();\n" : "export const retries = 3;\n");
-        response = { success: true, mode: "apply", summary: current.plan[0].action, details: "",
-          filesWritten: [file], filesTouched: [file], patch: "" };
+        response = changed(file);
       }
       return {
         events: (async function* () {
+          yield { type: "turn.started" };
           yield { type: "item.completed", item: { type: "agent_message", text: JSON.stringify(response) } };
           yield { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 3, output_tokens: 2 } };
         })(),
@@ -107,6 +101,9 @@ it("reviews read-only, applies that exact plan on a new local branch and refuses
   await runReviewCommand("quality", { format: "json", jobs: 1, maxTurns: 2, path: ["app.ts"] });
   const json = output.mock.calls[0][0] as string;
   const data = JSON.parse(json);
+  expect(data.version).toBe(2);
+  await fs.writeFile(report, JSON.stringify({ ...data, version: 1 }));
+  await expect(readReviewedPlan(report, "quality", [])).rejects.toThrow(/version 2/);
   expect(data).toMatchObject({ clean: true, usage: { turns: 2, inputTokens: 20 }, results: [{ plan }] });
   expect(prompts[0]).toContain("suppression");
   expect(modes).toEqual(["read-only", "read-only"]);
@@ -200,11 +197,11 @@ describe("persist", () => {
     await restoredCheckout();
   });
 
-  it("rolls back an unvalidated edit when the turn budget runs out mid-plan", async () => {
+  it("defers the whole plan before opening a writer when verification cannot fit", async () => {
     const { modes } = simulateCodex([plan]);
     await runAuditCommand("quality", { ...options, maxTurns: 3 });
-    expect(process.exitCode).toBe(1);
-    expect(modes).toEqual(["read-only", "read-only", "workspace-write"]);
+    expect(process.exitCode).toBeUndefined();
+    expect(modes).toEqual(["read-only", "read-only"]);
     await restoredCheckout();
     expect(await callGit("rev-list", "--count", "--all", "^main")).toBe("0\n");
   });
@@ -217,5 +214,16 @@ describe("persist", () => {
     expect(output.mock.calls.flat().join("\n")).toContain("Codex reserve reached");
     expect(startThread).not.toHaveBeenCalled();
     expect(await callGit("branch", "--list")).toBe("* main\n");
+  });
+
+  it("distinguishes a new reserve denial immediately before the writer from a failed last call", async () => {
+    const { modes, output } = simulateCodex([plan]);
+    jest.mocked(readCodexRemaining)
+      .mockResolvedValueOnce(80).mockResolvedValueOnce(60).mockResolvedValueOnce(35).mockResolvedValueOnce(20);
+    await runAuditCommand("quality", { ...options, reserve: 20 });
+    expect(modes).toEqual(["read-only", "read-only"]);
+    expect(process.exitCode).toBeUndefined();
+    expect(output.mock.calls.flat().join("\n")).toContain("Codex reserve reached");
+    await restoredCheckout();
   });
 });

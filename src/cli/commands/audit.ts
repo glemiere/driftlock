@@ -6,6 +6,8 @@ import { runAuditLoop, createAuditResult, type AuditOptions } from "../../core/o
 import { assertPlanRisk } from "../../core/plan/plan-utils";
 import { selectAuditors } from "../../core/plan/planner";
 import { TurnBudget, type RunLimits } from "../../core/utils/codex-turn";
+import { closeAccount } from "../../core/utils/codex-limits";
+import { checkModels } from "../../core/utils/model-check";
 import { tui } from "../tui";
 import {
   assertCleanWorkingTree, ensureDriftlockBranch, restoreBranch, pushBranch, openPullRequest,
@@ -17,6 +19,7 @@ import { prepareFocus, readReviewedPlan } from "./review";
 import { formatDigest, saveDigest } from "./persist";
 
 type AuditCommandOptions = AuditOptions & RunLimits & {
+  worktree?: boolean;
   debug?: boolean;
   pr?: boolean;
   path?: string[];
@@ -43,13 +46,14 @@ export async function runAuditCommand(list?: string, options: AuditCommandOption
     runOptions.reviewedPlan = saved.reviewedPlan;
     runOptions.focus = saved.focus;
     expectedHead = saved.head;
-  } else if (options.path || options.since !== undefined) {
-    const { scope, focus, empty } = await prepareFocus({ ...options, exclude: config.exclude });
+  } else {
+    const { scope, focus, empty, leads } = await prepareFocus({ ...options, exclude: config.exclude });
     if (empty) {
       console.log("No files in scope. No branch created or Codex calls made.");
       return;
     }
-    runOptions.focus = focus;
+    if (options.path || options.since !== undefined) runOptions.focus = focus;
+    runOptions.leads = leads;
     expectedHead = scope.head;
   }
 
@@ -59,6 +63,7 @@ export async function runAuditCommand(list?: string, options: AuditCommandOption
   if (persist) {
     await budget.checkReserve();
     if (budget.stopReason) {
+      closeAccount(budget);
       outcome.exitReason = budget.stopReason;
       console.log(formatDigest(outcome, budget, started, auditors, ctx));
       if (budget.usageError) process.exitCode = 1;
@@ -87,20 +92,33 @@ export async function runAuditCommand(list?: string, options: AuditCommandOption
       tui.setFooterInfo(`q to stop after this auditor · ${controls}`);
       tui.logLeft(`Persist · ${auditors.join(", ")} · ${budget.maxTurns} turns · ${controls}`);
     }
-    ctx = await ensureDriftlockBranch(cwd);
-    if (expectedHead && ctx.originalHead !== expectedHead) throw new Error("HEAD changed during setup.");
-    await budget.run(() => runAuditLoop(auditors, config, ctx, runOptions, outcome));
+    await checkModels(budget, config, auditors, persist ? "persist" : options.report ? "apply" : "audit",
+      msg => tui.logLeft(msg, "warn"), !runOptions.focus);
+    const stop = budget.stopReason;
+    if (stop) {
+      outcome.exitReason = stop;
+    } else {
+      ctx = await ensureDriftlockBranch(cwd, options.worktree);
+      if (expectedHead && ctx.originalHead !== expectedHead) throw new Error("HEAD changed during setup.");
+      if (ctx.worktree) {
+        runOptions.cwd = ctx.worktree;
+        const root = ctx.worktree;
+        config.exclude = config.exclude.map(file => path.resolve(root, path.relative(cwd, file)));
+      }
+      await budget.run(() => runAuditLoop(auditors, config, ctx, runOptions, outcome));
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     outcome.notes.set("Session", message);
     tui.logLeft(message, "error");
     process.exitCode = 1;
   } finally {
+    closeAccount(budget);
     try {
       await restoreBranch(ctx, cwd);
     } catch (error) {
       process.exitCode = 1;
-      const message = `Could not restore checkout. Inspect ${ctx.branch} before continuing. ${error}`;
+      const message = `Could not restore checkout. Inspect ${ctx.worktree ?? ctx.branch} before continuing. ${error}`;
       outcome.exitReason = "failed";
       outcome.notes.set("Checkout", message);
       tui.logLeft(message, "error");
@@ -116,7 +134,7 @@ export async function runAuditCommand(list?: string, options: AuditCommandOption
     console.log(digest);
     if (ctx.branch) {
       try {
-        console.log(`Digest saved to ${await saveDigest(cwd, ctx.branch, digest)}`);
+        console.log(`Digest saved to ${await saveDigest(cwd, ctx.branch, digest, outcome, budget, started)}`);
       } catch (error) {
         console.error(`Could not save digest. ${error}`);
       }
@@ -128,17 +146,18 @@ export async function runAuditCommand(list?: string, options: AuditCommandOption
   if (exitReason === "user_exit" && tui.getExitReason() !== "q") {
     process.exitCode = tui.getExitReason() === "SIGTERM" ? 143 : 130;
   }
-  if (failures.length || exitReason === "usage_unavailable" || (!persist && exitReason === "turn_limit")) {
+  if (failures.length || exitReason === "failed" || exitReason === "usage_unavailable" ||
+      (!persist && (exitReason === "turn_limit" || exitReason === "insufficient_turns"))) {
     if (failures.length) console.error(`Failed auditors: ${failures.join(", ")}`);
     process.exitCode = 1;
   }
   if (process.exitCode || exitReason === "user_exit" || !config.pullRequest.enabled || !committedPlans.length) return;
   if (!ctx.originalBranch) throw new Error("No base branch for the PR. Commits remain local.");
-  if (!(await pushBranch(ctx, cwd))) throw new Error("Push failed. Commits remain local.");
 
   // A persist run can end at the exact time or usage limit. Publish the
   // verified commit list without needing an extra Codex call.
-  if (persist) {
+  if (persist || budget.exhausted) {
+    if (!(await pushBranch(ctx, cwd))) throw new Error("Push failed. Commits remain local.");
     await openPullRequest(ctx, cwd, {
       title: `Driftlock · ${committedPlans.length} improvements`,
       body: committedPlans.map(plan => `- ${plan.commitMessage}`).join("\n"),
@@ -158,6 +177,8 @@ export async function runAuditCommand(list?: string, options: AuditCommandOption
     committedPlans,
     onInfo: console.log,
   }));
+  if (!summary) throw new Error("PR summary failed. Commits remain local.");
+  if (!(await pushBranch(ctx, cwd))) throw new Error("Push failed. Commits remain local.");
   console.log(`Including PR summary · ${budget.turns}/${budget.maxTurns} turns · ${budget.inputTokens} in / ${budget.outputTokens} out`);
   await openPullRequest(ctx, cwd, { ...summary, baseBranch: ctx.originalBranch });
 }

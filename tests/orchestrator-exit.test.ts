@@ -1,3 +1,4 @@
+import { proposal, approved } from "./contracts";
 import { jest } from "@jest/globals";
 import { tui } from "../src/cli/tui";
 import { loadConfig, type DriftlockConfig } from "../src/core/config-loader";
@@ -6,6 +7,7 @@ import { buildPlan } from "../src/core/plan/build-plan";
 import { validatePlan } from "../src/core/plan/validate-plan";
 import { commitPlanChanges } from "../src/core/git/git-manager";
 import { executePlanItem } from "../src/core/step/pipeline";
+import { runStepQualityGate } from "../src/core/quality/quality-gate-runner";
 
 jest.mock("../src/cli/tui", () => ({
   tui: { isExitRequested: jest.fn(), logLeft: jest.fn(), logRight: jest.fn() },
@@ -13,16 +15,16 @@ jest.mock("../src/cli/tui", () => ({
 jest.mock("../src/core/plan/build-plan", () => ({ buildPlan: jest.fn() }));
 jest.mock("../src/core/plan/validate-plan", () => ({ validatePlan: jest.fn() }));
 jest.mock("../src/core/step/pipeline", () => ({ executePlanItem: jest.fn() }));
+jest.mock("../src/core/quality/quality-gate-runner", () => ({
+  runStepQualityGate: jest.fn(), createTestFailureCondenser: jest.fn(),
+}));
+jest.mock("../src/core/git/rollback", () => ({ rollbackWorkingTree: jest.fn() }));
 jest.mock("../src/core/git/git-manager", () => ({
   commitPlanChanges: jest.fn(),
   assertCleanWorkingTree: jest.fn(),
 }));
 
-const plan = {
-  name: "Remove unused alias", noop: false, reason: "Unused",
-  plan: [{ action: "Remove alias", why: "No callers", category: "complexity", risk: "LOW",
-    filesInvolved: ["a.ts"], supportiveEvidence: ["a.ts:1"], steps: ["Remove alias in a.ts"] }],
-};
+const plan = proposal("README.md", "Remove alias");
 let config: DriftlockConfig;
 
 beforeEach(async () => {
@@ -30,9 +32,16 @@ beforeEach(async () => {
   config.runBaselineQualityGate = false;
   for (const key of ["build", "lint", "test"] as const) config.qualityGate[key].enabled = false;
   jest.mocked(tui.isExitRequested).mockReturnValue(false);
+  jest.mocked(tui.logLeft).mockReturnValue({
+    withSpinner: () => ({ success: jest.fn(), failure: jest.fn() }),
+  } as unknown as ReturnType<typeof tui.logLeft>);
   jest.mocked(buildPlan).mockResolvedValue({ plan, thread: null });
-  jest.mocked(validatePlan).mockResolvedValue({ valid: true });
-  jest.mocked(executePlanItem).mockResolvedValue(true);
+  jest.mocked(validatePlan).mockResolvedValue(approved);
+  jest.mocked(executePlanItem).mockImplementation(async (item, runtime) => {
+    runtime.scope.approvedTree = "reviewed";
+    runtime.remainingSteps -= item.steps.length;
+    return true;
+  });
   jest.mocked(commitPlanChanges).mockResolvedValue(true);
 });
 
@@ -42,13 +51,45 @@ it("records a committed plan before honoring a queued exit", async () => {
   expect(result.exitReason).toBe("user_exit");
   expect(result.committedPlans).toHaveLength(1);
   expect(commitPlanChanges).toHaveBeenCalledWith(expect.any(String), process.cwd(),
-    expect.objectContaining({ allowedPaths: ["a.ts"], excludePaths: [] }));
+    expect.objectContaining({ allowedPaths: ["README.md"], excludePaths: [] }));
+});
+
+function enableBaseline() {
+  config.runBaselineQualityGate = true;
+  config.qualityGate.test.enabled = true;
+  config.baselines!.quality!.enabled = true;
+  jest.mocked(runStepQualityGate).mockResolvedValueOnce({ passed: false, additionalContext: "first failing test" })
+    .mockResolvedValue({ passed: true });
+}
+
+it("cannot hide a failed baseline review by rerunning an unchanged flaky test", async () => {
+  enableBaseline();
+  jest.mocked(validatePlan).mockRejectedValueOnce(new Error("provider unavailable"));
+  await expect(runAuditLoop(["quality"], config)).rejects.toThrow("provider unavailable");
+  expect(runStepQualityGate).toHaveBeenCalledTimes(1);
+  expect(executePlanItem).not.toHaveBeenCalled();
+  expect(commitPlanChanges).not.toHaveBeenCalled();
+});
+
+it("only retries a baseline fix with a concrete failed check and carries its evidence", async () => {
+  enableBaseline();
+  jest.mocked(executePlanItem).mockImplementationOnce(async (_, runtime) => {
+    runtime.failedCheck = "expected 3, received 4";
+    return false;
+  });
+  const result = await runAuditLoop(["quality"], config, undefined, { maxCommits: 1 });
+  expect(result.committedPlans[0].auditorName).toBe("baseline");
+  expect(runStepQualityGate).toHaveBeenCalledTimes(1);
+  expect(buildPlan).toHaveBeenCalledTimes(2);
+  const context = jest.mocked(buildPlan).mock.calls[1][0].coreContext;
+  expect(context).toContain("first failing test");
+  expect(context).toContain("expected 3, received 4");
 });
 
 it("revises rejected plans, then runs extra validators in order", async () => {
   config.validators.custom = config.validators.plan;
   config.auditors.complexity.validators.push("custom");
-  jest.mocked(validatePlan).mockResolvedValueOnce({ valid: false, reason: "too vague" });
+  jest.mocked(validatePlan).mockResolvedValueOnce({ verdict: "rejected", reason: "too vague" });
   const result = await runAuditLoop(["complexity"], config);
   expect(buildPlan).toHaveBeenCalledTimes(2);
   expect(jest.mocked(buildPlan).mock.calls[1][0].revision?.rejectionReason).toContain("too vague");
@@ -57,7 +98,7 @@ it("revises rejected plans, then runs extra validators in order", async () => {
 });
 
 it("never regenerates a rejected saved plan", async () => {
-  jest.mocked(validatePlan).mockResolvedValueOnce({ valid: false, reason: "no" });
+  jest.mocked(validatePlan).mockResolvedValueOnce({ verdict: "rejected", reason: "no" });
   const result = await runAuditLoop(["complexity"], config, undefined, { reviewedPlan: plan });
   expect(result.exitReason).toBe("failed");
   expect(buildPlan).not.toHaveBeenCalled();
@@ -82,7 +123,7 @@ it("bounds commits and repeated failures", async () => {
 
 it("rejects out of scope plans, excessive risk and contradictory no-ops before editing", async () => {
   config.maxPlanRetries = 0;
-  for (const reviewedPlan of [{ ...plan, noop: true }, {
+  for (const reviewedPlan of [{ ...plan, disposition: "clean" }, {
     ...plan, plan: [{ ...plan.plan[0], risk: "HIGH" }],
   }]) {
     const result = await runAuditLoop(["quality"], config, undefined, { reviewedPlan });
@@ -94,9 +135,9 @@ it("rejects out of scope plans, excessive risk and contradictory no-ops before e
 
 it("keeps productive auditors running after a terminal rejection without retrying the failed auditor", async () => {
   config.maxPlanRetries = 0;
-  const rejected = { ...plan, plan: [{ ...plan.plan[0], action: "Different issue" }] };
+  const rejected = { ...plan, plan: [{ ...plan.plan[0], action: "Different issue", category: "another" }] };
   jest.mocked(buildPlan).mockResolvedValueOnce({ plan: rejected, thread: null });
-  jest.mocked(validatePlan).mockResolvedValueOnce({ valid: false, reason: "missing evidence" });
+  jest.mocked(validatePlan).mockResolvedValueOnce({ verdict: "rejected", reason: "missing evidence" });
   const result = await runAuditLoop(["quality", "complexity"], config, undefined, { persist: true });
   expect(result.exitReason).toBe("failed");
   expect(result.committedPlans).toHaveLength(1);

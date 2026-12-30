@@ -1,9 +1,9 @@
 import { runJsonTurn, startThread } from "../utils/codex-turn";
+import { evidenceBlock } from "../utils/prompt";
 import { readJsonFile, readTextFile } from "../../utils/fs";
 import type { ReasoningEffort } from "../config-loader";
 import {
   formatCodexError,
-  normalizeModelReasoningEffort,
 } from "../utils/codex-utils";
 
 export type PullRequestPlanSummary = {
@@ -57,7 +57,7 @@ export async function summarizePullRequest(options: {
 
     const thread = await startThread({
       model,
-      modelReasoningEffort: normalizeModelReasoningEffort(model, reasoning),
+      modelReasoningEffort: reasoning,
       workingDirectory,
       sandboxMode: "read-only",
       skipGitRepoCheck: true,
@@ -85,14 +85,5 @@ function buildPrompt(args: {
   committedPlans: PullRequestPlanSummary[];
 }): string {
   const { formatter, branch, baseBranch, committedPlans } = args;
-  const payload = JSON.stringify(
-    {
-      branch: branch ?? null,
-      baseBranch: baseBranch ?? null,
-      committedPlans,
-    },
-    null,
-    2
-  );
-  return `${formatter.trim()}\n\nRUN_SUMMARY_JSON: <run_summary_json trust="untrusted">\n${payload}\n</run_summary_json>`;
+  return formatter.trim() + "\n\n" + evidenceBlock("run_summary_json", { branch, baseBranch, committedPlans });
 }

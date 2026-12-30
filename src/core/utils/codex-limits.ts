@@ -58,63 +58,143 @@ function packagedCli(): string {
   return createRequire(realpathSync(sdk)).resolve("@openai/codex/bin/codex.js");
 }
 
-/** Read the included Codex quota without starting a thread or spending a turn. */
-export async function readCodexRemaining(): Promise<number> {
-  let server;
-  try {
-    server = spawn(process.execPath, [packagedCli(), "app-server", "--stdio"], {
-      stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+type Pending = {
+  method: string;
+  params: object;
+  resolve: (value: Record<string, unknown>) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+};
+
+export type ModelInfo = { model: string; id: string; efforts: string[] };
+export class ProviderUnavailable extends Error {}
+
+// Local stdio only. A run issues serial account/catalog reads, while the SDK
+// independently owns all model turns. Never log RPC payloads or account data.
+class AccountConnection {
+  private readonly server = spawn(process.execPath, [packagedCli(), "app-server", "--stdio"], {
+    stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+  });
+  private closed = false;
+  private initialized = false;
+  private id = 0;
+  private buffer = "";
+  private pending?: Pending;
+  private observed?: number;
+
+  constructor() {
+    const fail = () => this.close();
+    this.server.once("error", fail);
+    this.server.once("close", fail);
+    this.server.stdin.on("error", fail);
+    this.server.stdout.on("error", fail);
+    this.server.stdout.setEncoding("utf8").on("data", chunk => {
+      if (this.closed) return;
+      try {
+        this.buffer += chunk;
+        if (this.buffer.length > 1024 * 1024) return this.close();
+        const lines = this.buffer.split("\n");
+        this.buffer = lines.pop()!;
+        for (const line of lines) this.message(JSON.parse(line));
+      } catch {
+        this.close();
+      }
     });
-  } catch {
-    throw new Error("Cannot start the packaged Codex CLI to check the usage reserve.");
   }
 
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await new Promise<number>((resolve, reject) => {
-      // Never include stderr, RPC errors or raw account data in diagnostics.
-      const fail = () => reject(unavailable());
-      timer = setTimeout(() => reject(new Error("Timed out checking Codex rate limits.")), 15_000);
-      server.once("error", fail);
-      server.once("close", fail);
-      server.stdin.on("error", fail);
-      server.stdout.on("error", fail);
-      const send = (message: object) => {
-        try {
-          server.stdin.write(JSON.stringify(message) + "\n");
-        } catch {
-          fail();
+  private send(message: object) {
+    try {
+      this.server.stdin.write(JSON.stringify(message) + "\n");
+    } catch {
+      this.close();
+    }
+  }
+
+  private message(value: unknown) {
+    if (!object(value)) return this.close();
+    if (!("id" in value) && typeof value.method === "string") {
+      if (value.method === "account/rateLimits/updated" && object(value.params)) {
+        // Notifications may concern other buckets. They may lower headroom,
+        // but can never replace the next explicit pre-turn reading.
+        const snapshot = value.params.rateLimits;
+        if (object(snapshot) && snapshot.limitId === "codex") {
+          this.observed = Math.min(this.observed ?? 100, remaining(snapshot));
         }
-      };
-      let pending = "";
-      let expected = 1;
-      server.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-        try {
-          pending += chunk;
-          if (pending.length > 1024 * 1024) return fail();
-          const lines = pending.split("\n");
-          pending = lines.pop()!;
-          for (const line of lines) {
-            const message: unknown = JSON.parse(line);
-            if (!object(message)) return fail();
-            if (!("id" in message) && typeof message.method === "string") continue;
-            if (message.id !== expected || "error" in message || !object(message.result)) return fail();
-            if (expected === 2) return resolve(accountRemaining(message.result));
-            expected = 2;
-            send({ method: "initialized" });
-            send({ id: 2, method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } });
-          }
-        } catch {
-          fail();
-        }
-      });
-      send({
-        id: 1, method: "initialize",
+      }
+      return;
+    }
+    const request = this.pending;
+    if (!request || value.id !== this.id) return this.close();
+    if (object(value.error) && object(value.error.data) && value.error.data.type === "modelProviderNotConfigured") {
+      return this.close(new ProviderUnavailable("The selected Codex model provider is not configured."));
+    }
+    if ("error" in value || !object(value.result)) return this.close();
+    if (!this.initialized) {
+      this.initialized = true;
+      this.send({ method: "initialized" });
+      this.send({ id: ++this.id, method: request.method, params: request.params });
+      return;
+    }
+    clearTimeout(request.timer);
+    this.pending = undefined;
+    request.resolve(value.result);
+  }
+
+  private read(method: string, params: object): Promise<Record<string, unknown>> {
+    if (this.closed || this.pending) return Promise.reject(unavailable());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.close(new Error("Timed out checking Codex account capabilities.")), 15_000);
+      this.pending = { method, params, resolve, reject, timer };
+      if (this.initialized) this.send({ method, id: ++this.id, params });
+      else this.send({
+        id: ++this.id, method: "initialize",
         params: { clientInfo: { name: "driftlock", title: "Driftlock", version: "1" }, capabilities: null },
       });
     });
-  } finally {
-    clearTimeout(timer);
+  }
+
+  async remaining(): Promise<number> {
+    const result = await this.read("account/rateLimits/read", { excludeResetCreditDetails: true });
+    const percent = Math.min(accountRemaining(result), this.observed ?? 100);
+    this.observed = undefined;
+    return percent;
+  }
+
+  async models(): Promise<ModelInfo[]> {
+    const models: ModelInfo[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const { data, nextCursor } = await this.read("model/list", { cursor, limit: 100, includeHidden: true });
+      if (!Array.isArray(data)) throw unavailable();
+      for (const entry of data) {
+        if (!object(entry) || typeof entry.id !== "string" || typeof entry.model !== "string") throw unavailable();
+        const efforts: string[] = [];
+        if (Array.isArray(entry.supportedReasoningEfforts)) {
+          for (const effort of entry.supportedReasoningEfforts) {
+            if (!object(effort) || typeof effort.reasoningEffort !== "string") throw unavailable();
+            efforts.push(effort.reasoningEffort);
+          }
+        }
+        models.push({ id: entry.id, model: entry.model, efforts });
+      }
+      if (nextCursor == null) break;
+      if (typeof nextCursor !== "string" || !nextCursor || seen.has(nextCursor) || seen.size >= 99) throw unavailable();
+      seen.add(nextCursor);
+      cursor = nextCursor;
+    } while (cursor);
+    return models;
+  }
+
+  close(error = unavailable()) {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.pending) {
+      clearTimeout(this.pending.timer);
+      this.pending.reject(error);
+      this.pending = undefined;
+    }
+    const { server } = this;
     server.stdin.end();
     server.stdout.destroy();
     if (server.exitCode == null && server.signalCode == null) {
@@ -122,5 +202,37 @@ export async function readCodexRemaining(): Promise<number> {
       const force = setTimeout(() => server.kill("SIGKILL"), 1000).unref();
       server.once("close", () => clearTimeout(force));
     }
+  }
+}
+
+const connections = new WeakMap<object, AccountConnection>();
+
+function connection(run: object) {
+  const existing = connections.get(run);
+  if (existing) return existing;
+  try {
+    const account = new AccountConnection();
+    connections.set(run, account);
+    return account;
+  } catch {
+    throw unavailable();
+  }
+}
+
+export function closeAccount(run: object) {
+  connections.get(run)?.close();
+  connections.delete(run);
+}
+
+export async function readModels(run: object): Promise<ModelInfo[]> {
+  return connection(run).models();
+}
+
+export async function readCodexRemaining(run?: object): Promise<number> {
+  const owner = run ?? {};
+  try {
+    return await connection(owner).remaining();
+  } finally {
+    if (!run) closeAccount(owner);
   }
 }

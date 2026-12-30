@@ -11,6 +11,7 @@ export function fakeCodex(answer: unknown) {
     if (this.runStreamed !== runStreamed) throw new Error("Lost thread context");
     return {
       events: (async function* () {
+        yield { type: "turn.started" };
         yield { type: "item.completed", item: { type: "agent_message", text: "Looking into it" } };
         yield { type: "item.completed", item: { type: "agent_message", text: JSON.stringify(answer) } };
         yield { type: "turn.completed" };

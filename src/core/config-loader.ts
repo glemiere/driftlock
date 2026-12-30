@@ -24,6 +24,8 @@ export type FormatterConfig = {
   schema: string;
   model?: string;
   fixRegressionPath?: string;
+  fixRegressionModel?: string;
+  fixRegressionReasoning?: ReasoningEffort;
   reasoning?: ReasoningEffort;
 };
 
@@ -47,6 +49,7 @@ export type PullRequestConfig = {
 };
 
 export type DriftlockConfig = {
+  reviewMode?: "standard" | "compact";
   auditors: Record<string, AuditorConfig>;
   validators: Record<string, ValidatorConfig>;
   formatters: {
@@ -57,6 +60,7 @@ export type DriftlockConfig = {
     quality?: BaselineSanitazorConfig;
   };
   qualityGate: {
+    step?: string;
     build: QualityGateStageConfig;
     lint: QualityGateStageConfig;
     test: QualityGateStageConfig;
@@ -77,7 +81,19 @@ export type DriftlockConfig = {
 };
 
 export type GitHostSaas = "github";
-export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
+export type ReasoningEffort = NonNullable<import("@openai/codex-sdk").ThreadOptions["modelReasoningEffort"]>;
+
+// Use the same role overrides for capability discovery and actual repairs.
+export function withBaselineAuditor(config: DriftlockConfig, quality: BaselineSanitazorConfig): DriftlockConfig {
+  const { path, model, reasoning } = quality;
+  return {
+    ...config,
+    auditors: {
+      ...config.auditors,
+      baseline: { enabled: true, path, validators: ["plan"], model, reasoning },
+    },
+  };
+}
 
 type RawConfigObject = Record<string, unknown>;
 

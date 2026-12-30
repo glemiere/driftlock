@@ -5,7 +5,7 @@ export const rank = { high: 3, medium: 2, low: 1 };
 export type Severity = keyof typeof rank;
 export type ScanReport = Awaited<ReturnType<typeof scan>>["report"];
 
-function compare(current: Signal[], baseline: Signal[]) {
+export function compareSignals(current: Signal[], baseline: Signal[]) {
   const remaining = new Map<string, Signal[]>();
   for (const finding of baseline) {
     const matches = remaining.get(finding.fingerprint) ?? [];
@@ -31,7 +31,7 @@ export async function scanScope(cwd: string, scope: Scope, exclude: string[], ch
   const comparable = detectSignals(prior.files).filter(item =>
     !skipped.has(item.path) && !(item.related && skipped.has(item.related.path))
   );
-  const { introduced, resolved } = compare(findings, comparable);
+  const { introduced, resolved } = compareSignals(findings, comparable);
   const totals = new Map<string, number>();
   for (const item of findings) totals.set(item.path, (totals.get(item.path) ?? 0) + 1);
   const hotspots = current.files

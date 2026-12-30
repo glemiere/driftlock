@@ -6,26 +6,31 @@ import validatePlanSchema from "../assets/schemas/validate-plan.schema.json";
 import pullRequestSchema from "../assets/schemas/pull-request.schema.json";
 import testFailureSummarySchema from "../assets/schemas/test-failure-summary.schema.json";
 
-type JsonSchema = { type?: unknown; additionalProperties?: unknown };
+type JsonSchema = {
+  type?: unknown;
+  additionalProperties?: unknown;
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  items?: JsonSchema;
+  $defs?: Record<string, JsonSchema>;
+};
 
 function expectCodexOutputSchema(schema: JsonSchema, name: string) {
   expect(schema.type).toBe("object");
-  expect(schema.additionalProperties).toBe(false);
-  const properties = (schema as { properties?: unknown }).properties;
-  const required = (schema as { required?: unknown }).required;
-  expect(properties && typeof properties === "object" && !Array.isArray(properties)).toBe(true);
-  expect(Array.isArray(required)).toBe(true);
-
-  const requiredSet = new Set(
-    (required as unknown[]).filter((value): value is string => typeof value === "string")
-  );
-  for (const key of Object.keys(properties as Record<string, unknown>)) {
-    expect(requiredSet.has(key)).toBe(true);
+  function visit(node: JsonSchema, path: string) {
+    if (node.type === "object") {
+      expect({ path, closed: node.additionalProperties === false }).toEqual({ path, closed: true });
+      expect(node.properties).toBeDefined();
+      expect(node.required?.slice().sort()).toEqual(Object.keys(node.properties ?? {}).sort());
+    }
+    for (const [key, child] of Object.entries({ ...node.properties, ...node.$defs })) visit(child, path + "." + key);
+    if (node.items) visit(node.items, path + "[]");
   }
+  visit(schema, name);
 }
 
 describe("Codex output schemas", () => {
-  it("use top-level object schemas (Codex requirement)", () => {
+  it("uses closed objects with all fields required at every nesting level", () => {
     expectCodexOutputSchema(planSchema as JsonSchema, "plan.schema.json");
     expectCodexOutputSchema(executeStepSchema as JsonSchema, "execute-step.schema.json");
     expectCodexOutputSchema(validatePlanSchema as JsonSchema, "validate-plan.schema.json");

@@ -66,6 +66,7 @@ fixes(program.command("audit").description("Plan and apply fixes on a fresh Git 
   .action(runAuditCommand);
 
 fixes(program.command("persist").description("Keep fixing issues until a full pass makes no changes or a limit is reached"))
+  .option("--worktree", "use a temporary linked checkout (requires checks that work in a fresh checkout)")
   .addOption(new Option("--for <duration>", "stop starting turns after this duration, e.g. 30m or 4h")
     .argParser(parseDuration).conflicts("until"))
   .addOption(new Option("--until <HH:MM>", "stop at the next occurrence of this local time")

@@ -2,11 +2,11 @@ import { describe, expect, it, jest } from "@jest/globals";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { readCodexRemaining } from "../src/core/utils/codex-limits";
+import { readCodexRemaining, closeAccount, readModels } from "../src/core/utils/codex-limits";
 
 jest.mock("node:child_process", () => ({ spawn: jest.fn() }));
 
-function start() {
+function start(owner?: object) {
   const server = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(),
     kill: jest.fn((_signal?: string) => true),
@@ -14,7 +14,7 @@ function start() {
   const requests: unknown[] = [];
   server.stdin.on("data", chunk => requests.push(JSON.parse(chunk.toString())));
   jest.mocked(spawn).mockReturnValueOnce(server as unknown as ChildProcess);
-  const result = readCodexRemaining();
+  const result = readCodexRemaining(owner);
   const reply = (message: unknown) => server.stdout.write(JSON.stringify(message) + "\n");
   const init = () => reply({ id: 1, result: { userAgent: "test" } });
   return { server, requests, result, reply, init };
@@ -96,4 +96,42 @@ describe("readCodexRemaining", () => {
       jest.useRealTimers();
     }
   });
+});
+
+it("shares one connection across fresh reserve checks and paginated model discovery", async () => {
+  const run = {};
+  const { requests, reply, init, result, server } = start(run);
+  init();
+  reply({ id: 2, result: { rateLimits: codex } });
+  expect(await result).toBe(20);
+  const models = readModels(run);
+  expect(requests.at(-1)).toMatchObject({ id: 3, method: "model/list", params: { includeHidden: true } });
+  reply({ id: 3, result: { data: [{ id: "one", model: "one", hidden: true }], nextCursor: "next" } });
+  await Promise.resolve();
+  expect(requests.at(-1)).toMatchObject({ id: 4, method: "model/list", params: { cursor: "next" } });
+  reply({ id: 4, result: { data: [{ id: "two", model: "two", supportedReasoningEfforts: [
+    { reasoningEffort: "low" }, { reasoningEffort: "high" },
+  ] }], nextCursor: null } });
+  expect(await models).toEqual([{ id: "one", model: "one", efforts: [] }, { id: "two", model: "two", efforts: ["low", "high"] }]);
+
+  reply({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 95 } } } });
+  const next = readCodexRemaining(run);
+  expect(requests.at(-1)).toMatchObject({ id: 5, method: "account/rateLimits/read" });
+  reply({ id: 5, result: { rateLimits: codex } });
+  expect(await next).toBe(5);
+  expect(server.kill).not.toHaveBeenCalled();
+  expect(spawn).toHaveBeenCalledTimes(1);
+  closeAccount(run);
+  expect(server.kill).toHaveBeenCalledTimes(1);
+});
+
+it("never treats a previously good reading as current after disconnect", async () => {
+  const run = {};
+  const { init, reply, result, server } = start(run);
+  init();
+  reply({ id: 2, result: { rateLimits: codex } });
+  expect(await result).toBe(20);
+  server.emit("close", 1);
+  await expect(readCodexRemaining(run)).rejects.toThrow(/Cannot verify/);
+  closeAccount(run);
 });

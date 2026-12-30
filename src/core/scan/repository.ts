@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { git } from "../git/git-cli";
-import { isSourceFile, type SourceFile } from "./signals";
+import { isSourceFile, ScanLimitError, type SourceFile } from "./signals";
 
 const MAX_FILE = 512 * 1024;
 const MAX_SOURCE = 64 * 1024 * 1024;
@@ -61,7 +61,7 @@ export type Sources = { files: SourceFile[]; skipped: string[] };
 
 function checkSize(bytes: number) {
   if (bytes > MAX_SOURCE) {
-    throw new Error("Over 64 MiB of source. Narrow the scan using --path or configure exclude.");
+    throw new ScanLimitError("Over 64 MiB of source. Narrow the scan using --path or configure exclude.");
   }
 }
 

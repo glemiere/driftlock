@@ -1,3 +1,4 @@
+import { changed } from "./contracts";
 import path from "node:path";
 import { executePlanStep } from "../src/core/step/execute-plan-step";
 import { asset, fakeCodex } from "./codex-fixture";
@@ -8,11 +9,7 @@ const options = {
   formatterPath: asset("formatters/execute-step.md"),
   schemaPath: asset("schemas/execute-step.schema.json"),
 };
-const answer = {
-  success: true, summary: "ok", details: "detail", mode: "apply",
-  filesTouched: ["file"], filesWritten: ["file"],
-  patch: "--- a/file\n+++ b/file\n@@\n-foo\n+bar\n",
-};
+const answer = changed("file");
 
 it("binds the executor stream to a workspace-write thread and parses the result", async () => {
   const sdk = fakeCodex(answer);
@@ -23,8 +20,8 @@ it("binds the executor stream to a workspace-write thread and parses the result"
   expect(sdk.startThread).toHaveBeenCalledWith(expect.objectContaining({ sandboxMode: "workspace-write" }));
 });
 
-it("rejects output touching excluded paths even when only reported in a patch", async () => {
-  fakeCodex({ ...answer, patch: "--- a/excluded/file.ts\n+++ b/excluded/file.ts\n@@\n-foo\n+bar\n" });
+it("rejects output reporting excluded paths before accepting execution", async () => {
+  fakeCodex(changed("excluded/file.ts"));
   await expect(executePlanStep({
     ...options, excludePaths: [path.join(process.cwd(), "excluded")],
   })).rejects.toThrow(/excluded path/i);

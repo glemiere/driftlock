@@ -6,9 +6,11 @@ import {
   createPlanContext, planAuditor, selectAuditors, type PlanDecision,
 } from "../../core/plan/planner";
 import { resolveScope, type Scope, type ScopeOptions } from "../../core/scan/repository";
-import { checkPlan, type Focus } from "../../core/plan/plan-utils";
-import { scanScope } from "../../core/scan/scan";
-import { TurnBudget } from "../../core/utils/codex-turn";
+import { checkPlan, verifyEvidence, type Focus } from "../../core/plan/plan-utils";
+import { LeadQueue } from "../../core/plan/leads";
+import { inAudit, TurnBudget } from "../../core/utils/codex-turn";
+import { closeAccount } from "../../core/utils/codex-limits";
+import { checkModels } from "../../core/utils/model-check";
 import { plain } from "./scan";
 
 type ReviewOptions = {
@@ -21,7 +23,7 @@ type ReviewOptions = {
 
 type ReviewResult = PlanDecision & { auditor: string };
 export type ReviewReport = {
-  version: 1;
+  version: 2;
   head: string | null;
   clean: boolean;
   base: string | null;
@@ -43,13 +45,9 @@ export async function prepareFocus(options: ScopeOptions) {
   const focus = scopeFocus(scope);
   const empty = scope.base ? scope.changed.size === 0 : scope.files.length === 0;
   if (empty) return { scope, focus, empty };
-  const { report } = await scanScope(process.cwd(), scope, options.exclude, Boolean(scope.base));
-  focus.hints = {
-    base: scope.base,
-    hotspots: report.hotspots,
-    findings: report.findings.slice(0, 20).map(({ fingerprint, ...finding }) => finding),
-  };
-  return { scope, focus, empty };
+  const leads = new LeadQueue(scope, focus, options.exclude);
+  await leads.initialize(process.cwd());
+  return { scope, focus: leads.focus(""), empty, leads };
 }
 
 export async function reviewInParallel(
@@ -83,13 +81,18 @@ function formatReview(report: ReviewReport) {
     lines.push("");
     if (result.status !== "planned") {
       lines.push(`${plain(result.auditor)}  ·  ${result.status}  ·  ${plain(result.reason)}`);
+      if (result.inspected?.length) lines.push(`  Inspected  ${result.inspected.map(plain).join(", ")}`);
+      for (const gap of result.skipped ?? []) lines.push(`  Skipped  ${plain(gap)}`);
       continue;
     }
     lines.push(`${plain(result.auditor)}  ·  ${plain(result.plan.name)}`);
+    lines.push(`  Inspected  ${result.plan.inspected.map(plain).join(", ")}`);
+    for (const gap of result.plan.skipped) lines.push(`  Skipped  ${plain(gap)}`);
     for (const item of result.plan.plan) {
-      lines.push(`  [${item.risk}] ${plain(item.action)}`, `  ${plain(item.why)}`,
+      lines.push(`  [${item.severity} · ${item.risk} change risk] ${plain(item.action)}`, `  ${plain(item.why)}`,
         `  Files  ${item.filesInvolved.map(plain).join(", ")}`);
-      for (const evidence of item.supportiveEvidence) lines.push(`    • ${plain(evidence)}`);
+      for (const e of item.supportiveEvidence) lines.push(`    • ${plain(e.path)}:${e.startLine}-${e.endLine} ${plain(e.symbol)} · ${plain(e.observation)}`);
+      for (const check of item.acceptance) lines.push(`    Verify  ${plain(check)}`);
       item.steps.forEach((step, i) => lines.push(`    ${i + 1}. ${plain(step)}`));
     }
   }
@@ -101,31 +104,37 @@ export async function runReviewCommand(list: string | undefined, options: Review
   const config = await loadConfig({ mode: "review" });
   const names = selectAuditors(config, list);
   const cleanBefore = (await readWorktreeChanges(cwd)).size === 0;
-  const { scope, focus, empty } = await prepareFocus({ ...options, exclude: config.exclude });
+  const { scope, leads, focus, empty } = await prepareFocus({ ...options, exclude: config.exclude });
   const context = await createPlanContext(config);
   const usage = new TurnBudget(options.maxTurns);
-  const results = await usage.run(() => reviewInParallel(names, options.jobs, async auditor => {
-    if (empty) return { status: "noop", reason: "No files in scope." };
-    return planAuditor(auditor, config, context, {
-      focus,
-      onInfo: msg => console.error(plain(msg)),
-    });
-  }));
+  const onInfo = (msg: string) => console.error(plain(msg));
+  let results: ReviewResult[];
+  try {
+    if (!empty) await checkModels(usage, config, names, "review", onInfo);
+    results = await usage.run(() => reviewInParallel(names, options.jobs, async auditor => {
+      if (empty) return { status: "noop", reason: "No files in scope." };
+      return inAudit(auditor, 1, () => planAuditor(auditor, config, context, {
+        focus: leads?.focus(auditor) ?? focus, onInfo, head: scope.head, command: "review",
+      }));
+    }));
+  } finally {
+    closeAccount(usage);
+  }
   const clean = !!scope.head && cleanBefore && (await readWorktreeChanges(cwd)).size === 0 &&
     (await git(cwd, ["rev-parse", "HEAD"])).trim() === scope.head;
   const report: ReviewReport = {
-    version: 1, head: scope.head, clean, base: scope.base, paths: scope.paths, results, usage,
+    version: 2, head: scope.head, clean, base: scope.base, paths: scope.paths, results, usage,
   };
   console.log(options.format === "json" ? JSON.stringify(report, null, 2) : formatReview(report));
-  if (results.some(result => result.status === "failed")) process.exitCode = 1;
+  if (results.some(result => result.status === "failed" || result.status === "blocked" || result.status === "deferred")) process.exitCode = 1;
 }
 
 export async function readReviewedPlan(file: string, name: string, exclude: string[]) {
   const saved = JSON.parse(await readFile(file, "utf8")) as ReviewReport;
-  if (saved?.version !== 1 || !Array.isArray(saved.results) || !Array.isArray(saved.paths) ||
+  if (saved?.version !== 2 || !Array.isArray(saved.results) || !Array.isArray(saved.paths) ||
       !saved.paths.every(p => typeof p === "string") ||
       (saved.base !== null && (typeof saved.base !== "string" || !/^[a-f0-9]{40,64}$/.test(saved.base)))) {
-    throw new Error("Expected a Driftlock review JSON report.");
+    throw new Error("Expected a version 2 Driftlock report with evidence and acceptance checks. Run driftlock review again.");
   }
   if (saved.clean !== true) throw new Error("Review was made on a dirty checkout. Review a clean commit first.");
   const scope = await resolveScope(process.cwd(), { path: saved.paths, since: saved.base ?? undefined, exclude });
@@ -136,6 +145,7 @@ export async function readReviewedPlan(file: string, name: string, exclude: stri
   }
   const focus = scopeFocus(scope);
   const reviewedPlan = checkPlan(matching[0].plan, focus, exclude);
-  if (reviewedPlan.noop) throw new Error("There is no work in this plan.");
+  if (reviewedPlan.disposition !== "propose") throw new Error("There is no work in this plan.");
+  await verifyEvidence(reviewedPlan, process.cwd());
   return { focus, reviewedPlan, head: scope.head };
 }

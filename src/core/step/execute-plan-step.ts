@@ -1,12 +1,14 @@
-import { runJsonTurn, startThread } from "../utils/codex-turn";
-import path from "path";
+import { runJsonTurn, startThread, TurnError } from "../utils/codex-turn";
+import { evidenceBlock, relativePaths } from "../utils/prompt";
+import { assertPathsInScope } from "../git/git-manager";
+import { validateAgainstSchema } from "../../utils/schema-validator";
+import executorSchema from "../../../assets/schemas/execute-step.schema.json";
 import { readJsonFile, readTextFile } from "../../utils/fs";
 import type { ReasoningEffort } from "../config-loader";
 import {
   combinePrompts,
   combineWithCoreContext,
   formatCodexError,
-  normalizeModelReasoningEffort,
 } from "../utils/codex-utils";
 
 type StepMode = "apply" | "fix_regression";
@@ -33,12 +35,11 @@ export type ExecutePlanStepOptions = {
 };
 
 export type ExecutePlanStepResult = {
-  success: boolean;
+  outcome: "changed" | "already_satisfied" | "blocked" | "failed";
   summary: string;
-  details?: string;
-  filesTouched?: string[];
-  filesWritten?: string[];
-  patch?: string;
+  evidence: string[];
+  filesWritten: string[];
+  requiredPaths: string[];
   mode: StepMode;
 };
 
@@ -48,7 +49,7 @@ export async function executePlanStep(
   options: ExecutePlanStepOptions
 ): Promise<{
   result: ExecutePlanStepResult | undefined;
-  agentMessage: string | null;
+  error?: string;
   thread: ExecutorThread | null;
 }> {
   const {
@@ -71,20 +72,18 @@ export async function executePlanStep(
   const formatter = await readTextFile(formatterPath);
   const outputSchema = (await readJsonFile(schemaPath)) as unknown;
   const basePrompt = combinePrompts(
-    buildStepPrompt(stepText, mode, excludePaths, workingDirectory),
-    formatter
+    formatter,
+    buildStepPrompt(stepText, mode, excludePaths, workingDirectory)
   );
   const combinedPrompt = combineWithCoreContext(coreContext ?? null, basePrompt);
 
-  const normalizedReasoning = normalizeModelReasoningEffort(model, reasoning);
 
   onInfo?.(
     `[execute-step] running executor in mode="${mode}" with model: ${model}${
-      normalizedReasoning ? ` (reasoning: ${normalizedReasoning})` : ""
+      reasoning ? ` (reasoning: ${reasoning})` : ""
     }`
   );
 
-  let latestAgentMessage: string | null = null;
   let parsed: ExecutePlanStepResult | undefined;
 
   let thread: ExecutorThread | null = providedThread ?? null;
@@ -93,18 +92,18 @@ export async function executePlanStep(
     const shouldStartNewThread =
       !thread ||
       thread.driftlock?.model !== model ||
-      thread.driftlock?.reasoning !== normalizedReasoning;
+      thread.driftlock?.reasoning !== reasoning;
 
     if (shouldStartNewThread) {
       thread = await startThread({
         model,
-        modelReasoningEffort: normalizedReasoning,
+        modelReasoningEffort: reasoning,
         workingDirectory,
         additionalDirectories: (additionalDirectories ?? []).filter(Boolean),
         sandboxMode: "workspace-write",
         skipGitRepoCheck: true,
       }) as unknown as ExecutorThread;
-      thread.driftlock = { model, reasoning: normalizedReasoning };
+      thread.driftlock = { model, reasoning };
     }
 
     if (!thread) {
@@ -114,19 +113,17 @@ export async function executePlanStep(
     parsed = await runJsonTurn<ExecutePlanStepResult>(
       thread, combinedPrompt, outputSchema, `execute-step:${mode}`, turnTimeoutMs, onEvent
     );
+    validateAgainstSchema(parsed, executorSchema, { schemaName: "Executor" });
     if (parsed.mode !== mode) throw new Error("Executor returned the wrong mode.");
-    latestAgentMessage = JSON.stringify(parsed);
   } catch (error) {
     const message = formatCodexError(error);
     onInfo?.(`[execute-step] Codex error: ${message}`);
-    return { result: undefined, agentMessage: null, thread };
+    if (error instanceof TurnError) throw error;
+    return { result: undefined, error: message, thread };
   }
 
-  if (parsed) {
-    enforceExcludes(parsed, workingDirectory, excludePaths);
-  }
-
-  return { result: parsed, agentMessage: latestAgentMessage, thread };
+  assertPathsInScope(workingDirectory, parsed.filesWritten, { excludePaths });
+  return { result: parsed, thread };
 }
 
 function buildStepPrompt(
@@ -135,81 +132,9 @@ function buildStepPrompt(
   excludePaths: string[],
   workingDirectory: string
 ): string {
-  return `${stepText.trim()}\n\nMODE: ${mode}\n\n${buildExcludedPathsBlock(
-    excludePaths,
-    workingDirectory
-  )}`;
-}
-
-function buildExcludedPathsBlock(excludePaths: string[], workingDirectory: string): string {
-  const unique = Array.from(new Set((excludePaths ?? []).filter(Boolean)));
-  if (unique.length === 0) {
-    return "Excluded paths (do NOT touch):\n<excluded_paths>(none)</excluded_paths>";
-  }
-
-  const lines = unique.map((excludedPath) => {
-    const relative = path.relative(workingDirectory, excludedPath);
-    const display =
-      relative && !relative.startsWith("..") && !path.isAbsolute(relative)
-        ? relative
-        : excludedPath;
-    return `- ${display}`;
-  });
-
-  return ["Excluded paths (do NOT touch):", "<excluded_paths>", ...lines, "</excluded_paths>"].join(
-    "\n"
-  );
-}
-
-function enforceExcludes(
-  result: ExecutePlanStepResult,
-  workingDirectory: string,
-  excludePaths: string[]
-): void {
-  if (!excludePaths || excludePaths.length === 0) return;
-
-  const normalizedExcluded = excludePaths.map((p) => path.resolve(p));
-  const filesFromResult = new Set<string>();
-
-  const gather = (files?: string[]) => {
-    if (!files) return;
-    for (const file of files) {
-      if (typeof file === "string") {
-        filesFromResult.add(file);
-      }
-    }
-  };
-
-  gather(result.filesTouched);
-  gather(result.filesWritten);
-  gather(extractFilesFromPatch(result.patch));
-
-  for (const file of filesFromResult) {
-    const absolute = path.resolve(workingDirectory, file);
-    const hitsExcluded = normalizedExcluded.some(
-      (excludedPath) =>
-        absolute === excludedPath || absolute.startsWith(`${excludedPath}${path.sep}`)
-    );
-    if (hitsExcluded) {
-      throw new Error(`Executor output touches excluded path: ${file}`);
-    }
-  }
-}
-
-function extractFilesFromPatch(patch?: string): string[] {
-  if (!patch || typeof patch !== "string") return [];
-  const files = new Set<string>();
-  const lines = patch.split("\n");
-  for (const line of lines) {
-    if (line.startsWith("+++ ") || line.startsWith("--- ")) {
-      const parts = line.split(/\s+/);
-      if (parts.length >= 2) {
-        const filePart = parts[1];
-        if (filePart === "/dev/null") continue;
-        const normalized = filePart.replace(/^a\//, "").replace(/^b\//, "");
-        files.add(normalized);
-      }
-    }
-  }
-  return Array.from(files);
+  return [
+    `MODE: ${mode}`,
+    evidenceBlock("excluded_paths", relativePaths(workingDirectory, excludePaths)),
+    stepText,
+  ].join("\n\n");
 }

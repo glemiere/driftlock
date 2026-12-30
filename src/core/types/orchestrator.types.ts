@@ -1,5 +1,7 @@
 import type { DriftlockConfig, ReasoningEffort } from "../config-loader";
 import type { ExecutePlanStepResult, ExecutorThread } from "../step/execute-plan-step";
+import type { Candidate } from "../git/candidate";
+import type { ChangeScope } from "../git/git-manager";
 import type { CommandResult } from "../utils/run-commands";
 
 export type PlanContext = {
@@ -15,6 +17,8 @@ export type PlanContext = {
 
 export type StepQualityGateResult = {
   passed: boolean;
+  transient?: boolean;
+  infrastructure?: boolean;
   additionalContext?: string;
 };
 
@@ -25,21 +29,27 @@ export type PlanItem = {
   steps: string[];
   category: string;
   risk: "LOW" | "MEDIUM" | "HIGH";
-  supportiveEvidence: string[];
+  supportiveEvidence: {
+    path: string; symbol: string; startLine: number; endLine: number; observation: string;
+  }[];
+  severity: "MINOR" | "IMPORTANT" | "CRITICAL";
+  acceptance: string[];
 };
 
 export type ParsedPlan = {
   plan: PlanItem[];
-  noop: boolean;
+  disposition: "propose" | "clean" | "blocked" | "insufficient_evidence";
+  inspected: string[];
+  skipped: string[];
   reason: string;
   name: string;
 };
 
+export type StepDescription = string | (Omit<PlanItem, "steps"> & { step: string });
+
 export type StepPhaseResult =
-  | { kind: "abort"; thread?: ExecutorThread | null }
-  | { kind: "retry"; additionalContext: string; thread?: ExecutorThread | null }
-  | { kind: "noop"; reason: string; thread?: ExecutorThread | null }
-  | { kind: "proceed"; execution: ExecutePlanStepResult; codeSnapshots: Record<string, string>; thread: ExecutorThread | null };
+  | { kind: "abort"; reason: string }
+  | { kind: "proceed"; execution: ExecutePlanStepResult; candidate: Candidate; thread: ExecutorThread | null };
 
 export type StepTracker = {
   recordAttempt(): boolean;
@@ -49,7 +59,7 @@ export type StepTracker = {
 
 export type ExecuteStepPhaseArgs = {
   auditorName: string;
-  stepText: string;
+  stepText: StepDescription;
   mode: "apply" | "fix_regression";
   model: string;
   reasoning?: ReasoningEffort;
@@ -58,16 +68,14 @@ export type ExecuteStepPhaseArgs = {
   coreContext?: string | null;
   excludePaths: string[];
   allowedPaths?: readonly string[];
-  stepFiles?: Set<string>;
+  scope: ChangeScope;
+  previousSteps?: StepDescription[];
+  normalize?: (files: string[]) => Promise<void>;
   workingDirectory: string;
   additionalDirectories?: string[];
   additionalContext: string;
   turnTimeoutMs?: number;
   tracker: StepTracker;
-  executeStepValidatorPath?: string;
-  executeStepValidatorModel?: string;
-  executeStepValidatorReasoning?: ReasoningEffort;
-  validateSchemaPath?: string;
   thread: ExecutorThread | null;
 };
 
@@ -86,4 +94,6 @@ export type QualityStageContext = {
   cwd: string;
   onCondenseTestFailure?: (stdout: string, stderr: string) => Promise<string | undefined>;
   touchedFiles?: string[];
+  verifyCandidate?: () => Promise<void>;
+  targeted?: boolean;
 };

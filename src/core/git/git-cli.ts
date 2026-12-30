@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 
 // Keep paths, branch names and model output out of the shell. Buffering bytes
 // through execFile also preserves filenames across UTF-8 stream boundaries.
-export function runGitTool(tool: "git" | "gh", cwd: string, args: string[]): Promise<string> {
+export function runGitTool(tool: "git" | "gh", cwd: string, args: string[], index?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       tool,
@@ -11,7 +11,7 @@ export function runGitTool(tool: "git" | "gh", cwd: string, args: string[]): Pro
         cwd,
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" },
+        env: { ...process.env, ...(index && { GIT_INDEX_FILE: index }), GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" },
       },
       (error, stdout, stderr) => {
         if (error) {

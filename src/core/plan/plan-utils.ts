@@ -1,47 +1,119 @@
+import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import type { ParsedPlan } from "../types/orchestrator.types";
 import { validateAgainstSchema } from "../../utils/schema-validator";
 import planSchema from "../../../assets/schemas/plan.schema.json";
+import { inspectWorktreeFile } from "../git/worktree-file";
 
 export type Focus = {
   paths: string[];
   changedFiles?: string[];
   hints?: unknown;
+  priorityLeads?: string[];
 };
+
+function checkPath(name: string, cwd: string, exclude: string[]) {
+  const file = name.replace(/^\.\//, "");
+  if (!file || path.isAbsolute(file) || /[\\\x00-\x1f]/.test(file) ||
+      file.split("/").some(segment => ["", ".", "..", ".git"].includes(segment.toLowerCase()))) {
+    throw new Error(`Expected an exact repository-relative file path: ${name}`);
+  }
+  const absolute = path.resolve(cwd, file);
+  if (exclude.some(dir => absolute === dir || absolute.startsWith(dir + path.sep))) {
+    throw new Error(`Plan touches excluded paths: ${file}`);
+  }
+  return file;
+}
+
+export function inFocus(file: string, focus?: Focus): boolean {
+  return (!focus?.paths.length || focus.paths.some(p => p === "." || file === p || file.startsWith(p + "/"))) &&
+    (!focus?.changedFiles || focus.changedFiles.includes(file));
+}
 
 export function checkPlan(value: unknown, focus?: Focus, exclude: string[] = [], cwd = process.cwd()): ParsedPlan {
   validateAgainstSchema(value, planSchema, { schemaName: "Plan" });
   const parsed = value as ParsedPlan;
-  if (parsed.noop !== (parsed.plan.length === 0)) {
-    throw new Error("A no-op must have an empty plan. A proposal must contain at least one action.");
+  if ((parsed.disposition === "propose") !== (parsed.plan.length > 0)) {
+    throw new Error("Only a proposal may contain actions. A proposal must contain at least one action.");
   }
-  if (parsed.noop && !parsed.reason?.trim()) throw new Error("Missing reason for no-op.");
-  for (const item of parsed.plan) {
-    if (!item.filesInvolved?.length || !item.supportiveEvidence?.some(line => line.trim())) {
-      throw new Error("Each action must list exact files and supporting evidence.");
+  if (!parsed.reason.trim() || parsed.skipped.some(reason => !reason.trim())) {
+    throw new Error("Explain the decision and any gaps in coverage.");
+  }
+  if (!parsed.name.trim()) throw new Error("Name the assessment.");
+  const inspected = new Set(parsed.inspected.map(file => checkPath(file, cwd, exclude)));
+  if (parsed.disposition === "clean") {
+    if (parsed.skipped.length || ![...inspected].some(file => inFocus(file, focus) && parsed.reason.includes(file))) {
+      throw new Error("A clean result must name an inspected file in scope and explain the checks. Report gaps as insufficient_evidence.");
     }
-    if (!item.steps || item.steps.length > 5 || item.steps.some(step => !step.trim())) {
-      throw new Error("Each action needs one to five concrete steps.");
+    const missed = focus?.priorityLeads?.filter(path => !inspected.has(path));
+    if (missed?.length) throw new Error(`Check these priority leads or report incomplete coverage: ${missed.join(", ")}`);
+  }
+  for (const item of parsed.plan) {
+    if (![item.action, item.why, item.category].every(value => value.trim())) {
+      throw new Error("Each action needs a description, reason and category.");
+    }
+    if (item.steps.some(step => !step.trim()) || item.acceptance.some(check => !check.trim())) {
+      throw new Error("Each action needs concrete steps and acceptance checks.");
+    }
+    for (const claim of item.supportiveEvidence) {
+      const file = checkPath(claim.path, cwd, exclude);
+      if (!inspected.has(file) || !claim.observation.trim() || !claim.symbol.trim() || claim.startLine > claim.endLine) {
+        throw new Error(`Give a specific observation and valid line range in an inspected file: ${file}`);
+      }
     }
     for (const name of item.filesInvolved) {
-      const file = name.replace(/^\.\//, "");
-      if (!file || path.isAbsolute(file) || /[\\\x00-\x1f]/.test(file) ||
-          file.split("/").some(segment => ["", ".", "..", ".git"].includes(segment.toLowerCase()))) {
-        throw new Error(`Expected an exact repository-relative file path: ${name}`);
-      }
-      const absolute = path.resolve(cwd, file);
-      if (exclude.some(dir => absolute === dir || absolute.startsWith(dir + path.sep))) {
-        throw new Error(`Plan touches excluded paths: ${file}`);
-      }
-      if (focus?.paths.length && !focus.paths.some(p => p === "." || file === p || file.startsWith(p + "/"))) {
-        throw new Error(`File outside selected paths: ${file}`);
-      }
-      if (focus?.changedFiles && !focus.changedFiles.includes(file)) {
-        throw new Error(`File outside the selected change set: ${file}`);
-      }
+      const file = checkPath(name, cwd, exclude);
+      if (!inFocus(file, focus)) throw new Error(`File outside selected paths or change set: ${file}`);
     }
   }
   return parsed;
+}
+
+// Check the referenced files on the host. Read only as far as the last cited
+// line, without trusting the model to have opened a file or following symlinks.
+export async function verifyEvidence(plan: ParsedPlan, cwd: string): Promise<void> {
+  const root = await fs.realpath(cwd);
+  // A new file may sit below a missing directory. Validate each existing
+  // ancestor so a missing final path cannot hide an earlier symlink.
+  const checked = new Set<string>();
+  for (const item of plan.plan) for (const file of item.filesInvolved) {
+    const parts = file.replace(/^\.\//, "").split("/");
+    for (let i = 0; i < parts.length; i++) {
+      const name = parts.slice(0, i + 1).join("/");
+      const isFile = i === parts.length - 1;
+      if (!isFile && checked.has(name)) continue;
+      const { stat } = await inspectWorktreeFile(root, name);
+      if (!stat) break;
+      if (isFile ? !stat.isFile() : !stat.isDirectory()) {
+        throw new Error(`Unsafe edit path or non-file target: ${file}`);
+      }
+      if (!isFile) checked.add(name);
+    }
+  }
+  const lines = new Map(plan.inspected.map(name => [name.replace(/^\.\//, ""), 0]));
+  for (const item of plan.plan) for (const claim of item.supportiveEvidence) {
+    const file = claim.path.replace(/^\.\//, "");
+    lines.set(file, Math.max(lines.get(file) ?? 0, claim.endLine));
+  }
+  for (const [file, required] of lines) {
+    const { absolute, stat } = await inspectWorktreeFile(root, file);
+    if (!stat?.isFile()) throw new Error(`Missing or unsafe evidence file: ${file}`);
+    if (!required) continue;
+    const handle = await fs.open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
+    let count = 0;
+    let trailing = false;
+    try {
+      for await (const bytes of handle.createReadStream()) {
+        if (bytes.includes(0)) throw new Error(`Cannot verify binary evidence: ${file}`);
+        for (const byte of bytes) if (byte === 10) count++;
+        trailing = bytes[bytes.length - 1] !== 10;
+        if (count >= required) break;
+      }
+    } finally {
+      await handle.close();
+    }
+    if (count + Number(trailing) < required) throw new Error(`Evidence exceeds the last line in ${file}:${required}`);
+  }
 }
 
 export function assertPlanRisk(plan: ParsedPlan, limit: "low" | "medium" | "high" = "medium") {

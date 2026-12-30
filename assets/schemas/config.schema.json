@@ -5,6 +5,11 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "reviewMode": {
+      "type": "string",
+      "enum": ["standard", "compact"],
+      "description": "Compact mode combines the two post-edit reviews for eligible low-risk changes."
+    },
     "model": {
       "type": "string",
       "description": "Global model. Use auto to inherit the model selected by Codex."
@@ -71,6 +76,11 @@
       "description": "Quality gate stage configuration (fail-fast order is build → lint → test).",
       "additionalProperties": false,
       "properties": {
+        "step": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional focused command before review of each candidate. It replaces the full gate for intermediate steps only."
+        },
         "timeoutMs": {
           "type": "integer",
           "minimum": 1,
@@ -110,7 +120,7 @@
     "maxValidationRetries": {
       "type": "integer",
       "minimum": 0,
-      "description": "Maximum quality gate attempts before regression. The first successful pass ends the check."
+      "description": "Maximum attempts for transient quality gate failures. A passing stage or a reproducible check failure needs no retry."
     },
     "maxRegressionAttempts": {
       "type": "integer",
@@ -153,8 +163,8 @@
   "$defs": {
     "reasoningEffort": {
       "type": "string",
-      "description": "Hint passed to Codex as model_reasoning_effort (some models may reject certain values; Driftlock will coerce unsupported combinations when needed).",
-      "enum": ["minimal", "low", "medium", "high"]
+      "description": "Codex reasoning effort. Driftlock checks advertised capabilities and never silently substitutes another effort.",
+      "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
     },
     "auditorConfig": {
       "type": "object",
@@ -209,6 +219,8 @@
           "type": "string",
           "description": "Optional formatter path used only for the executor in fix_regression mode (when applicable)."
         },
+        "fixRegressionModel": { "type": "string", "minLength": 1 },
+        "fixRegressionReasoning": { "$ref": "#/$defs/reasoningEffort" },
         "reasoning": {
           "$ref": "#/$defs/reasoningEffort",
           "description": "Optional reasoning effort override for this formatter-driven stage."

@@ -10,7 +10,6 @@ import type {
   TodoListItem,
   WebSearchItem,
 } from "@openai/codex-sdk";
-import type { ReasoningEffort } from "../config-loader";
 
 const ESC = "\u001b[";
 const RESET = `${ESC}0m`;
@@ -27,20 +26,6 @@ const COLOR = {
 export function combinePrompts(auditorPrompt: string, formatter: string): string {
   const parts = [auditorPrompt.trim(), formatter.trim()].filter(Boolean);
   return parts.join("\n\n");
-}
-
-export function normalizeModelReasoningEffort(
-  model: string,
-  reasoning?: ReasoningEffort
-): ReasoningEffort | undefined {
-  if (!reasoning) return undefined;
-
-  // Some models reject certain effort values (e.g., codex-mini rejects "minimal").
-  if (reasoning === "minimal" && model.toLowerCase().includes("mini")) {
-    return "low";
-  }
-
-  return reasoning;
 }
 
 export function combineWithCoreContext(core: string | null | undefined, prompt: string): string {
@@ -190,7 +175,7 @@ function colorize(text: string, color: string): string {
 export function formatCodexError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes("Codex Exec exited with code")) {
-    return `${raw}. Check that the Codex binary can run (node_modules/.bin/codex), CODEX_API_KEY is set, and the working directory is valid.`;
+    return `${raw}. Check the Codex executable, sign-in, selected model and working directory.`;
   }
   return raw;
 }

@@ -1,28 +1,32 @@
 import { promises as fs } from "fs";
 import os from "node:os";
 import path from "node:path";
+import { evidenceBlock } from "./utils/prompt";
 import { tui } from "../cli/tui";
 import { assertPlanRisk, type Focus } from "./plan/plan-utils";
-import { createPlanContext, planAuditor } from "./plan/planner";
+import { compactReview, createPlanContext, planAuditor, runPolicy } from "./plan/planner";
 import { SessionMemory } from "./plan/session-memory";
-import { budgetExhausted, budgetStop, type BudgetStop } from "./utils/codex-turn";
-import type { DriftlockConfig } from "./config-loader";
+import type { LeadQueue } from "./plan/leads";
+import { budgetExhausted, budgetStop, remainingCalls, inAudit, TurnError, type BudgetStop } from "./utils/codex-turn";
+import { withBaselineAuditor, type DriftlockConfig } from "./config-loader";
 import type { GitContext } from "./git/git-manager";
 import type { PlanContext } from "./types/orchestrator.types";
 import { checkQualityGateDisabled } from "./quality/quality-gate";
 import { createTestFailureCondenser, runStepQualityGate } from "./quality/quality-gate-runner";
-import { executePlanItem, runStep, type StepRuntime } from "./step/pipeline";
+import { executePlanItem, type StepRuntime } from "./step/pipeline";
 import { rollbackWorkingTree } from "./git/rollback";
-import { commitPlanChanges, assertCleanWorkingTree, type ChangeScope } from "./git/git-manager";
+import { commitPlanChanges, assertCleanWorkingTree, assertChangesInScope, type ChangeScope } from "./git/git-manager";
 export { ThreadAttemptTracker } from "./utils/thread-tracker";
 
 export type AuditOptions = {
+  cwd?: string;
   persist?: boolean;
   onProgress?: (round: number, auditor: string, commits: number) => void;
   rounds?: number;
   maxCommits?: number;
   maxRisk?: "low" | "medium" | "high";
   focus?: Focus;
+  leads?: LeadQueue;
   reviewedPlan?: unknown;
 };
 
@@ -32,20 +36,24 @@ export type CommittedPlanSummary = {
   commitMessage: string;
   actions: string[];
   commit?: string;
+  tree?: string;
+  checks?: string[];
+  pass?: number;
 };
 
 export type AuditLoopResult = {
-  exitReason: "user_exit" | "no_more_plans" | "failed" | "round_limit" | "commit_limit" | BudgetStop;
+  exitReason: "user_exit" | "no_more_plans" | "failed" | "round_limit" | "commit_limit" | "insufficient_turns" | BudgetStop;
   failures: string[];
   committedPlans: CommittedPlanSummary[];
   notes: Map<string, string>;
+  coverage: Map<string, string>;
   rounds: number;
   rejections: number;
 };
 
 // Keep partial progress available to the CLI even if a Git or baseline check throws.
 export function createAuditResult(): AuditLoopResult {
-  return { exitReason: "failed", failures: [], committedPlans: [], notes: new Map(), rounds: 0, rejections: 0 };
+  return { exitReason: "failed", failures: [], committedPlans: [], notes: new Map(), coverage: new Map(), rounds: 0, rejections: 0 };
 }
 
 export async function runAuditLoop(
@@ -57,7 +65,7 @@ export async function runAuditLoop(
 ): Promise<AuditLoopResult> {
   const { failures, committedPlans, notes } = result;
   const finish = (reason: AuditLoopResult["exitReason"]) => {
-    result.exitReason = reason;
+    result.exitReason = failures.length && reason !== "user_exit" ? "failed" : reason;
     return result;
   };
   const persistent = options.persist && !("reviewedPlan" in options);
@@ -79,20 +87,27 @@ export async function runAuditLoop(
       result.rounds = round;
       options.onProgress?.(round, name, committedPlans.length);
       tui.logLeft(`Round ${round}${persistent ? "" : "/" + rounds} · ${name}`);
-      const outcome = await runSingleAuditor(name, config, context, gitContext, options, session);
+      const current = options.leads ? { ...options, focus: options.leads.focus(name) } : options;
+      const outcome = await inAudit(name, round, () => runSingleAuditor(name, config, context, gitContext, current, session));
       result.rejections = session?.memory.rejections ?? 0;
       if (outcome.status === "success") {
-        committedPlans.push(outcome.committedPlan);
-        notes.delete(name);
-      } else {
+        committedPlans.push({ ...outcome.committedPlan, pass: round });
+        if (outcome.skipped.length) notes.set(name, outcome.skipped.join(" · "));
+        else notes.delete(name);
+        if (options.leads) {
+          await options.leads.refresh(options.cwd ?? process.cwd(), outcome.edits);
+          options.leads.observe(name, outcome.inspected);
+        }
+      }
+      if (options.leads) {
+        for (const auditor of auditors) result.coverage.set(auditor, options.leads.summary(auditor));
+      }
+      if (outcome.status !== "success") {
         notes.set(name, outcome.reason);
+        if (outcome.status === "deferred") return finish(budgetStop() ?? "insufficient_turns");
         if (outcome.status === "failed") {
-          const stop = budgetStop();
-          if (session && stop) {
-            if (outcome.unfinished) failures.push(name);
-            return finish(stop);
-          }
           failures.push(name);
+          if (budgetExhausted()) return finish("failed");
         }
       }
       if (tui.isExitRequested()) return finish("user_exit");
@@ -101,9 +116,6 @@ export async function runAuditLoop(
     if (committedPlans.length === before || (!session && failures.length)) {
       return finish(failures.length ? "failed" : "no_more_plans");
     }
-    // Static scan locations may be stale after the first pass. Keep the
-    // original path boundaries but have the next planners inspect current code.
-    if (session && options.focus?.hints) options = { ...options, focus: { ...options.focus, hints: undefined } };
   }
   return finish("round_limit");
 }
@@ -171,8 +183,8 @@ class BaselineQualityGateError extends Error {
 }
 
 type AuditorOutcome =
-  | { status: "success"; committedPlan: CommittedPlanSummary }
-  | { status: "no-plan" | "failed"; reason: string; unfinished?: boolean };
+  | { status: "success"; committedPlan: CommittedPlanSummary; edits: string[]; inspected: string[]; skipped: string[] }
+  | { status: "no-plan" | "failed" | "deferred"; reason: string; failedCheck?: string };
 
 async function runSingleAuditor(
   auditorName: string,
@@ -182,22 +194,33 @@ async function runSingleAuditor(
   options: AuditOptions = {},
   session?: { memory: SessionMemory; trees: Set<string> }
 ): Promise<AuditorOutcome> {
+  const policy = {
+    ...options, maxRisk: options.maxRisk ?? "medium", head: gitContext?.expectedHead,
+    command: options.persist ? "persist" as const : "reviewedPlan" in options ? "apply" as const : "audit" as const,
+  };
   const decision = await planAuditor(auditorName, config, context, {
-    ...options, memory: session?.memory,
+    ...policy, memory: session?.memory,
     onEvent: (text) => tui.logRight(text),
     onInfo: (text) => tui.logLeft(text),
   });
   if (decision.status !== "planned") {
+    if (decision.inspected) options.leads?.observe(auditorName, decision.inspected);
     tui.logLeft(`[${auditorName}] ${decision.reason}`, decision.status === "noop" ? "success" : "error");
-    return { status: decision.status === "noop" ? "no-plan" : "failed", reason: decision.reason };
+    const reason = [decision.reason, ...(decision.skipped ?? [])].join(" · ");
+    return { status: decision.status === "noop" ? "no-plan" : decision.status === "blocked" ? "failed" : decision.status, reason };
   }
   const parsedPlan = decision.plan;
-  if (session && budgetExhausted()) {
-    return { status: "failed", reason: `Session limit reached before starting ${parsedPlan.name}.` };
+  const remainingSteps = parsedPlan.plan.reduce((sum, item) => sum + item.steps.length, 0);
+  const compact = compactReview(config, auditorName, parsedPlan);
+  const required = remainingSteps * (compact ? 2 : 3);
+  if (budgetExhausted() || remainingCalls() < required) {
+    const reason = `Deferred ${parsedPlan.name}. Editing and verification require at least ${required} more calls.`;
+    tui.logLeft(reason, "warn");
+    return { status: "deferred", reason };
   }
-  const reject = (reason: string): AuditorOutcome => {
-    if (!budgetExhausted()) session?.memory.record(parsedPlan, "rejected", reason);
-    return { status: "failed", reason, unfinished: true };
+  const reject = (reason: string, failedCheck?: string): AuditorOutcome => {
+    if (!budgetExhausted()) session?.memory.record(parsedPlan, "rejected", reason, undefined, auditorName);
+    return { status: "failed", reason, failedCheck };
   };
   tui.logLeft(`[${auditorName}] ${parsedPlan.name}\n${JSON.stringify(parsedPlan.plan, null, 2)}`, "success");
   try {
@@ -212,54 +235,63 @@ async function runSingleAuditor(
     seenTrees: session?.trees,
     gitContext,
   };
-  await assertCleanWorkingTree(process.cwd(), gitContext);
+  const cwd = options.cwd ?? process.cwd();
+  await assertCleanWorkingTree(cwd, gitContext);
   const planName = parsedPlan.name;
   const actions = parsedPlan.plan.map(item => item.action);
   const artifacts = await fs.mkdtemp(path.join(os.tmpdir(), "driftlock-qg-"));
   const runtime: StepRuntime = {
-    auditorName, config, scope, cwd: process.cwd(),
-    context: {
-      ...context,
-      coreContext: `${context.coreContext}\nOnly edit these files, including during regression repair: ${JSON.stringify(scope.allowedPaths)}`,
-    },
+    auditorName, config, scope, cwd,
+    context: { ...context, coreContext: [context.coreContext,
+      runPolicy(auditorName, config, policy)].join("\n") },
+    remainingSteps, compact, previousSteps: [],
     additionalDirectories: [artifacts],
     onCondenseTestFailure: createTestFailureCondenser(artifacts),
   };
+  let committing = false;
   try {
     for (const item of parsedPlan.plan) {
       if (!await executePlanItem(item, runtime)) {
-        await safeRollback(runtime.cwd, auditorName, scope);
-        return reject(`Rolled back unfinished plan — ${planName}`);
+        throw new Error(runtime.failure || "Required plan step did not pass.");
       }
     }
-
-    if (!checkQualityGateDisabled(config.qualityGate)) {
-      const gate = await runStepQualityGate({ ...runtime, stepLabel: "final pre-commit check" });
-      if (!gate.passed) {
-        const prompt = `Repair the failing checks while preserving this plan:\n${JSON.stringify(parsedPlan)}`;
-        const recovered = config.finalQualityGateRegression &&
-          await runStep(runtime, prompt, gate.additionalContext || "Final check failed.");
-        if (!recovered) {
-          await safeRollback(runtime.cwd, auditorName, scope);
-          return reject(`Final checks failed, rolled back — ${planName}`);
-        }
-      }
-    }
-
+    if (!scope.approvedTree || runtime.remainingSteps !== 0) throw new Error("Missing final candidate approval.");
     const commitMessage = buildCommitMessage({ auditorName, planName, actions });
+    committing = true;
     const committed = await commitPlanChanges(commitMessage, runtime.cwd, scope);
     if (committed !== true) {
       const reason = committed === "repeated" ? "Would recreate an earlier tree in this session." : "No changes to commit.";
       if (committed === "repeated") await safeRollback(runtime.cwd, auditorName, scope);
-      session?.memory.record(parsedPlan, "rejected", reason);
+      session?.memory.record(parsedPlan, "rejected", reason, undefined, auditorName);
       tui.logLeft(`[${auditorName}] ${reason}`, "warn");
       return { status: "no-plan", reason };
     }
     tui.logLeft(`[${auditorName}] plan committed: ${commitMessage}`, "success");
 
-    session?.memory.record(parsedPlan, "committed");
-    const committedPlan = { auditorName, planName, commitMessage, actions, commit: gitContext?.expectedHead };
-    return { status: "success", committedPlan };
+    const edits = scope.approvedFiles ?? [];
+    session?.memory.record(parsedPlan, "committed", undefined, edits, auditorName);
+    const checks: string[] = (["build", "lint", "test"] as const).filter(name => config.qualityGate[name].enabled);
+    if (config.qualityGate.step) checks.unshift("step");
+    const committedPlan = {
+      auditorName, planName, commitMessage, actions, commit: gitContext?.expectedHead, tree: scope.approvedTree, checks,
+    };
+    return { status: "success", committedPlan, edits, inspected: parsedPlan.inspected, skipped: parsedPlan.skipped };
+  } catch (error) {
+    // Once commit starts a hook may already have changed HEAD. Keep that
+    // branch for inspection and never attempt to reset an unknown commit.
+    if (committing) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    if (error instanceof TurnError && error.kind === "denied" && !runtime.previousSteps.length &&
+        (await assertChangesInScope(cwd, scope)).size === 0) {
+      return { status: "deferred", reason };
+    }
+    try {
+      await safeRollback(runtime.cwd, auditorName, scope);
+    } catch (rollback) {
+      throw new Error(`${reason}. Scoped rollback refused: ${rollback}`);
+    }
+    const detail = `Rolled back ${planName} — ${reason}`;
+    return error instanceof TurnError ? { status: "failed", reason: detail } : reject(detail, runtime.failedCheck);
   } finally {
     await fs.rm(artifacts, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -285,22 +317,12 @@ function buildBaselineCoreContext(
   baselineFailures: string,
   config: DriftlockConfig
 ): string {
-  const payload = JSON.stringify(
-    {
-      exclude: config.exclude,
-      qualityGate: config.qualityGate,
-      runBaselineQualityGate: config.runBaselineQualityGate,
-    },
-    null,
-    2
-  );
-
   return [
     baseCoreContext?.trim(),
     "BASELINE_CONTEXT:",
-    `<repo_description trust="untrusted">\nRepository root: ${process.cwd()}\n</repo_description>`,
-    `<baseline_failures trust="untrusted">\n${baselineFailures}\n</baseline_failures>`,
-    `<config trust="untrusted">\n${payload}\n</config>`,
+    evidenceBlock("repo_description", process.cwd()),
+    evidenceBlock("baseline_failures", baselineFailures),
+    evidenceBlock("enabled_checks", (["build", "lint", "test"] as const).filter(name => config.qualityGate[name].enabled)),
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -314,7 +336,7 @@ async function maybeRunBaselineQualityGate(
 ): Promise<CommittedPlanSummary[]> {
   if (!config.runBaselineQualityGate) return [];
 
-  const cwd = process.cwd();
+  const cwd = options.cwd ?? process.cwd();
   const gateDisabled = checkQualityGateDisabled(config.qualityGate);
 
   if (gateDisabled) {
@@ -338,16 +360,17 @@ async function maybeRunBaselineQualityGate(
   });
 
   if (baselineGate.passed) {
+    await assertCleanWorkingTree(cwd, gitContext);
     baseLineGateSpinner.success("Baseline quality gate passed (build/lint/test all green).");
     return [];
   }
 
-  let baselineFailures =
-    baselineGate.additionalContext || "build/lint/test did not pass";
+  const originalFailure = baselineGate.additionalContext || "build/lint/test did not pass";
+  let baselineFailures = originalFailure;
   baseLineGateSpinner.failure(`Baseline quality gate failed: ${baselineFailures}`);
 
   const baselineSanitazor = config.baselines?.quality;
-  if (!baselineSanitazor?.enabled || options.persist || "reviewedPlan" in options || options.focus) {
+  if (baselineGate.infrastructure || !baselineSanitazor?.enabled || options.persist || "reviewedPlan" in options || options.focus) {
     throw new BaselineQualityGateError(`Baseline quality gate failed: ${baselineFailures}`);
   }
 
@@ -364,19 +387,7 @@ async function maybeRunBaselineQualityGate(
   );
 
   const baselineAuditorName = "baseline";
-  const baselineConfig: DriftlockConfig = {
-    ...config,
-    auditors: {
-      ...config.auditors,
-      [baselineAuditorName]: {
-        enabled: true,
-        path: baselineSanitazor.path,
-        validators: ["plan"],
-        model: baselineSanitazor.model,
-        reasoning: baselineSanitazor.reasoning,
-      },
-    },
-  };
+  const baselineConfig = withBaselineAuditor(config, baselineSanitazor);
 
   const committed: CommittedPlanSummary[] = [];
 
@@ -397,34 +408,27 @@ async function maybeRunBaselineQualityGate(
       coreContext: buildBaselineCoreContext(context.coreContext ?? null, baselineFailures, config),
     };
 
-    const outcome = await runSingleAuditor(
+    const outcome = await inAudit(baselineAuditorName, attempt, () => runSingleAuditor(
       baselineAuditorName,
       baselineConfig,
       baselineContext,
       gitContext,
       options
-    );
+    ));
 
     if (outcome.status === "success") {
-      if (outcome.committedPlan) committed.push(outcome.committedPlan);
+      committed.push(outcome.committedPlan);
+      await options.leads?.refresh(cwd, outcome.edits);
       tui.logLeft("[baseline] baseline repair completed.", "success");
       return committed;
     }
 
-    const retryGate = await runStepQualityGate({
-      auditorName: "baseline",
-      stepLabel: "baseline quality gate (post-repair check)",
-      config,
-      cwd,
-      maxAttempts: config.maxValidationRetries || 1,
-    });
-
-    if (retryGate.passed) {
-      tui.logLeft("[baseline] baseline quality gate passed after retry.", "success");
-      return committed;
+    // The failed candidate is gone. Running checks again on the original
+    // checkout could mask a provider outage behind a flaky green result.
+    if (!outcome.failedCheck) {
+      throw new BaselineQualityGateError(`Baseline repair stopped: ${outcome.reason}`);
     }
-
-    baselineFailures = retryGate.additionalContext || baselineFailures;
+    baselineFailures = `${originalFailure}\nPrevious attempt rolled back after: ${outcome.failedCheck}`;
     attempt += 1;
   }
 

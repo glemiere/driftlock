@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 export type SourceFile = { path: string; text: string };
 type Location = { path: string; line: number };
+export type DuplicateIndex = Map<string, Location>;
+export class ScanLimitError extends Error {}
 export type Signal = Location & {
   rule: string;
   severity: "high" | "medium" | "low";
@@ -32,7 +34,7 @@ const LARGE_FILE_LINES = 500;
 const BLOCK_LINES = 10;
 const MIN_BLOCK_CHARS = 160;
 const MIN_DISTINCT_LINES = 5;
-const MAX_SIGNALS = 50_000;
+export const MAX_SIGNALS = 50_000;
 
 function fingerprint(...evidence: string[]): string {
   return createHash("sha256").update(evidence.join("\0")).digest("base64url");
@@ -103,15 +105,14 @@ function findDuplicates(
 }
 
 /** Supply files in path order so duplicate locations are consistent across scans. */
-export function detectSignals(files: Iterable<SourceFile>): Signal[] {
+export function detectSignals(files: Iterable<SourceFile>, firstSeen: DuplicateIndex = new Map()): Signal[] {
   const signals: Signal[] = [];
   function emit(signal: Signal): void {
     if (signals.length >= MAX_SIGNALS) {
-      throw new Error(`More than ${MAX_SIGNALS} findings. Narrow the scan with --path.`);
+      throw new ScanLimitError(`More than ${MAX_SIGNALS} findings. Narrow the scan with --path.`);
     }
     signals.push(signal);
   }
-  const firstSeen = new Map<string, Location>();
   for (const { path, text } of files) {
     const code: CodeLine[] = [];
     let nonblank = 0;

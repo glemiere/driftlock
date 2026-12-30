@@ -7,6 +7,7 @@ import { state } from "./state";
 import { wrapLine } from "./text";
 import fs from "node:fs";
 import path from "node:path";
+import { redactDiagnostics } from "../../core/utils/prompt";
 
 export type LogHandle = {
   withSpinner: (name?: Parameters<typeof startSpinner>[0]) => SpinnerHandle;
@@ -19,7 +20,7 @@ const ANSI_REGEX = /\u001b\[[0-9;]*[A-Za-z]/g;
 export function enableLeftLogFile(filePath: string): void {
   disableLeftLogFile();
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  leftLogFileStream = fs.createWriteStream(filePath, { flags: "w" });
+  leftLogFileStream = fs.createWriteStream(filePath, { flags: "w", mode: 0o600 });
 }
 
 export function disableLeftLogFile(): Promise<void> {
@@ -75,6 +76,7 @@ function scheduleRightFlush(): void {
 }
 
 function push(side: "left" | "right", message: string, colorKey?: keyof typeof COLORS): void {
+  message = redactDiagnostics(message);
   const effectiveColor = colorKey ?? (side === "right" ? "right" : undefined);
   const colorPrefix = effectiveColor && COLORS[effectiveColor] ? COLORS[effectiveColor] : "";
   const coloredMessage = colorPrefix ? `${colorPrefix}${message}${RESET}` : message;

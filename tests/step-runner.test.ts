@@ -1,28 +1,29 @@
+import { changed } from "./contracts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, jest } from "@jest/globals";
 
-const mockExecutePlanStep = jest.fn();
-jest.mock("../src/core/step/execute-plan-step", () => ({
-  executePlanStep: (...args: unknown[]) => mockExecutePlanStep(...args),
+jest.mock("../src/core/git/candidate", () => ({
+  captureCandidate: async () => ({ tree: "fixed", base: "initial", diff: "+const a = 1" }),
 }));
+jest.mock("../src/core/step/execute-plan-step");
+jest.mock("../src/core/git/worktree");
 
-const mockCaptureWorktreeSnapshot = jest.fn();
-const mockDiffWorktreeSnapshots = jest.fn();
-jest.mock("../src/core/git/worktree", () => ({
-  captureWorktreeSnapshot: (...args: unknown[]) => mockCaptureWorktreeSnapshot(...args),
-  diffWorktreeSnapshots: (...args: unknown[]) => mockDiffWorktreeSnapshots(...args),
-}));
-
+import { executePlanStep } from "../src/core/step/execute-plan-step";
+import { captureWorktreeSnapshot, diffWorktreeSnapshots } from "../src/core/git/worktree";
 import { executeStepPhase } from "../src/core/step/step-runner";
+
+const mockExecutePlanStep = jest.mocked(executePlanStep);
+const mockCaptureWorktreeSnapshot = jest.mocked(captureWorktreeSnapshot);
+const mockDiffWorktreeSnapshots = jest.mocked(diffWorktreeSnapshots);
 
 describe("executeStepPhase", () => {
   let tmpDir: string;
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driftlock-step-runner-"));
     mockExecutePlanStep.mockResolvedValue({
-      result: { success: true, summary: "ok", mode: "apply" }, thread: null,
+      result: changed("src/a.ts"), thread: null,
     });
     mockCaptureWorktreeSnapshot.mockResolvedValue({ files: new Map() });
     mockDiffWorktreeSnapshots.mockReturnValue(["src/a.ts"]);
@@ -32,22 +33,30 @@ describe("executeStepPhase", () => {
   const run = (excludePaths: string[], allowedPaths?: string[]) => executeStepPhase({
     auditorName: "test", stepText: "Do a thing", mode: "apply", model: "test-model",
     workingDirectory: tmpDir, formatterPath: "formatter.md", schemaPath: "schema.json",
-    excludePaths, allowedPaths, additionalContext: "",
+    scope: { allowedPaths, excludePaths }, excludePaths, allowedPaths, additionalContext: "",
     tracker: { recordAttempt: () => true, isExhausted: () => false }, thread: null,
   });
 
-  it("uses actual Git changes when the executor omits file metadata", async () => {
+  it("verifies the actual Git changes against the executor report", async () => {
     fs.mkdirSync(path.join(tmpDir, "src"));
     fs.writeFileSync(path.join(tmpDir, "src/a.ts"), "export const a = 1;\n");
     const result = await run([], ["src/a.ts"]);
     expect(result).toMatchObject({
-      kind: "proceed", execution: { filesTouched: ["src/a.ts"], filesWritten: ["src/a.ts"] },
+      kind: "proceed", execution: { filesWritten: ["src/a.ts"] },
     });
   });
 
   it("refuses both excluded and unapproved edits", async () => {
     expect((await run([path.join(tmpDir, "src")])).kind).toBe("abort");
     expect((await run([], ["src/b.ts"])).kind).toBe("abort");
+  });
+
+  it("rejects unsupported success and any new diff for an already satisfied step", async () => {
+    mockExecutePlanStep.mockResolvedValueOnce({ result: { ...changed("src/a.ts"), evidence: [" "] }, thread: null });
+    expect(await run([], ["src/a.ts"])).toMatchObject({ kind: "abort", reason: expect.stringContaining("evidence") });
+    mockDiffWorktreeSnapshots.mockReturnValueOnce([]);
+    mockExecutePlanStep.mockResolvedValueOnce({ result: { ...changed(), outcome: "already_satisfied" }, thread: null });
+    expect(await run([], ["src/a.ts"])).toMatchObject({ kind: "abort", reason: expect.stringContaining("new Git changes") });
   });
 
   it("does not run an executor if the initial Git snapshot fails", async () => {

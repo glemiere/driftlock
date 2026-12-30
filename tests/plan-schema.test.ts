@@ -1,25 +1,11 @@
+import { proposal } from "./contracts";
 import { describe, expect, it } from "@jest/globals";
 import planSchema from "../assets/schemas/plan.schema.json";
 import { validateAgainstSchema } from "../src/utils/schema-validator";
 
 const schemaName = "Plan schema";
 
-const basePlan = {
-  name: "Example plan",
-  noop: false,
-  reason: "Work identified",
-  plan: [
-    {
-      action: "Do something",
-      why: "Because it's needed",
-      filesInvolved: ["file.ts"],
-      steps: ["step"],
-      supportiveEvidence: ["file.ts: evidence of problem"],
-      risk: "LOW",
-      category: "security",
-    },
-  ],
-};
+const basePlan = proposal("file.ts", "Do something");
 
 describe("plan schema", () => {
   it("rejects numeric risk", () => {
@@ -63,7 +49,7 @@ describe("plan schema", () => {
   });
 
   it("still allows a no-op without proposing any edits", () => {
-    const valid = { ...basePlan, noop: true, plan: [], reason: "No applicable changes" };
+    const valid = { ...basePlan, disposition: "clean", plan: [], reason: "No applicable changes" };
     expect(() => validateAgainstSchema(valid, planSchema, { schemaName })).not.toThrow();
   });
 
@@ -172,7 +158,7 @@ describe("plan schema", () => {
           action: "Do something",
           why: "Because",
           filesInvolved: ["file.ts"],
-          supportiveEvidence: ["file.ts: evidence"],
+          supportiveEvidence: basePlan.plan[0].supportiveEvidence,
           category: "security",
           steps: ["step"],
         },
@@ -187,7 +173,7 @@ describe("plan schema", () => {
   it("allows noop plan with reason", () => {
     const valid = {
       ...basePlan,
-      noop: true,
+      disposition: "clean",
       reason: "No changes required",
       plan: [],
     };
@@ -198,7 +184,7 @@ describe("plan schema", () => {
   it("rejects noop without reason", () => {
     const invalid = {
       name: "noop",
-      noop: true,
+      disposition: "clean",
       plan: [],
     };
 
@@ -207,14 +193,15 @@ describe("plan schema", () => {
     );
   });
 
-  it("allows supportiveEvidence as an optional evidence array", () => {
+  it("allows structured evidence from more than one location", () => {
     const valid = {
       ...basePlan,
       plan: [
         {
           ...basePlan.plan[0],
           supportiveEvidence: [
-            "apps/auth/src/service.ts: duplicated validation logic near lines 40-80",
+            ...basePlan.plan[0].supportiveEvidence,
+            { path: "src/service.ts", symbol: "check", startLine: 40, endLine: 80, observation: "duplicated validation" },
           ],
         },
       ],

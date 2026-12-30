@@ -9,6 +9,7 @@ import {
   commitPlanChanges,
   ensureDriftlockBranch,
   openPullRequest,
+  pushBranch,
   restoreBranch,
 } from "../src/core/git/git-manager";
 import { captureWorktreeSnapshot, diffWorktreeSnapshots } from "../src/core/git/worktree";
@@ -20,6 +21,16 @@ jest.setTimeout(30000);
 
 describe("pull request publication", () => {
   afterEach(() => { jest.restoreAllMocks(); });
+
+  it("pins the push to the verified commit and refuses a branch that moved", async () => {
+    const ctx = { branch: "driftlock/fix", expectedHead: "a".repeat(40) };
+    const git = jest.spyOn(gitCli, "git").mockResolvedValueOnce("b".repeat(40)).mockResolvedValue("");
+    expect(await pushBranch(ctx, "/repo")).toBe(false);
+    expect(git).toHaveBeenCalledTimes(1);
+    git.mockResolvedValueOnce(ctx.expectedHead + "\n");
+    expect(await pushBranch(ctx, "/repo")).toBe(true);
+    expect(git).toHaveBeenLastCalledWith("/repo", ["push", "origin", ctx.expectedHead + ":refs/heads/driftlock/fix"]);
+  });
 
   it("passes the base and summary as literal arguments to gh", async () => {
     const gh = jest.spyOn(gitCli, "runGitTool").mockResolvedValueOnce("").mockResolvedValue("url");
@@ -87,6 +98,14 @@ describe("Git management in a temporary repository", () => {
     await rollbackWorkingTree(cwd, scope);
     expect(await fs.readFile(path.join(cwd, "tracked"), "utf8")).toBe("fixed\n");
     expect(await run("rev-list", "--count", "HEAD")).toBe("2\n");
+  });
+
+  it("will not commit a different staged tree even when every path is approved", async () => {
+    const approvedTree = (await run("rev-parse", "HEAD^{tree}")).trim();
+    await write("tracked", "late mutation\n");
+    await expect(commitPlanChanges("unsafe", cwd, { allowedPaths: ["tracked"], approvedTree }))
+      .rejects.toThrow(/staged Git tree differs/);
+    expect(await run("rev-list", "--count", "HEAD")).toBe("1\n");
   });
 
   it("restores the original commit when starting in detached HEAD", async () => {

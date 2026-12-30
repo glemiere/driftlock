@@ -3,10 +3,11 @@ import type { ParsedPlan } from "../src/core/types/orchestrator.types";
 
 function proposal(action: string, ...files: string[]): ParsedPlan {
   return {
-    name: "Cleanup", noop: false, reason: "",
+    name: "Cleanup", disposition: "propose", reason: "Cleanup", inspected: files, skipped: [],
     plan: [{
       action, filesInvolved: files, why: "Specific defect", steps: ["Add guard"],
-      category: "quality", supportiveEvidence: ["Test fails"], risk: "LOW",
+      category: "quality", supportiveEvidence: [{ path: files[0], symbol: "func", startLine: 1, endLine: 1, observation: action + files.join() }],
+      risk: "LOW", severity: "MINOR", acceptance: ["Guard the call"],
     }],
   };
 }
@@ -54,4 +55,33 @@ it("bounds untrusted history without forgetting old actions or truncating JSON",
   expect(entries.length).toBeLessThanOrEqual(8);
   expect(entries.at(-1)).toMatchObject({ action: hostile, additionalFiles: 1, outcome: "rejected" });
   expect(memory.repeated(proposal("Fix 0", "a.ts"))).toContain("committed");
+});
+
+it("expires findings only after their underlying evidence was changed in Git", () => {
+  const memory = new SessionMemory();
+  const first = proposal("Fix value", "a.ts");
+  memory.record(first, "committed", undefined, ["a.ts"]);
+  const reworded = structuredClone(first);
+  reworded.plan[0].action = "Use the correct value";
+  expect(memory.repeated(reworded)).toContain("committed");
+  const next = proposal("Adjust second value", "a.ts", "b.ts");
+  memory.record(next, "committed", undefined, ["b.ts"]);
+  expect(memory.repeated(first)).toContain("committed");
+  memory.record(proposal("Change original function", "a.ts"), "committed", undefined, ["a.ts"]);
+  expect(memory.repeated(first)).toBeUndefined();
+});
+
+it("matches reordered observations for the same auditor even if the planner changes its category", () => {
+  const memory = new SessionMemory();
+  const plan = proposal("Use the configured limit", "a.ts", "b.ts");
+  const claim = plan.plan[0].supportiveEvidence[0];
+  plan.plan[0].supportiveEvidence.push({ ...claim, path: "b.ts", observation: "The caller uses the default" });
+  memory.record(plan, "committed", undefined, ["a.ts"], "reliability");
+  const revised = structuredClone(plan);
+  revised.plan[0].action = "Honor local settings";
+  revised.plan[0].category = "configuration";
+  revised.plan[0].supportiveEvidence.reverse();
+  revised.plan[0].supportiveEvidence[0].path = "./b.ts";
+  expect(memory.duplicates(revised, "reliability")).toHaveLength(1);
+  expect(memory.duplicates(revised, "documentation")).toHaveLength(0);
 });

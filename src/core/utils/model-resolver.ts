@@ -47,8 +47,11 @@ export function resolveAuditorReasoning(
 export function resolveExecuteStepModel(
   config: DriftlockConfig,
   auditorName?: string,
-  _mode: ExecuteStepMode = "apply"
+  mode: ExecuteStepMode = "apply"
 ): string {
+  if (mode === "fix_regression" && config.formatters.executeStep.fixRegressionModel) {
+    return config.formatters.executeStep.fixRegressionModel;
+  }
   if (config.formatters.executeStep.model) {
     return config.formatters.executeStep.model;
   }
@@ -66,8 +69,11 @@ export function resolveExecuteStepModel(
 export function resolveExecuteStepReasoning(
   config: DriftlockConfig,
   auditorName?: string,
-  _mode: ExecuteStepMode = "apply"
+  mode: ExecuteStepMode = "apply"
 ): ReasoningEffort | undefined {
+  if (mode === "fix_regression" && config.formatters.executeStep.fixRegressionReasoning) {
+    return config.formatters.executeStep.fixRegressionReasoning;
+  }
   if (config.formatters.executeStep.reasoning) {
     return config.formatters.executeStep.reasoning;
   }
