@@ -7,7 +7,7 @@
 
   <output schema="assets/schemas/plan.schema.json">
     <format>Return exactly one JSON object; no prose outside JSON.</format>
-    <top_level_fields>name (string), plan (array), noop (boolean), reason (string when noop=true)</top_level_fields>
+    <top_level_fields>Always include name (string), plan (array), noop (boolean) and reason (string).</top_level_fields>
   </output>
 
   <severity_legend>
@@ -50,7 +50,8 @@
       <field>supportiveEvidence</field>
     </required_fields>
     <steps_contract>
-      <rule>steps is an array of 1..N atomic, concrete, self-contained instructions.</rule>
+      <rule>List every file to edit, including tests, in filesInvolved using exact repository-relative paths.</rule>
+      <rule>Provide one to five concrete, self-contained steps per action.</rule>
       <rule>Prefer exactly 1 step per plan item; merge related edits into a single multi-file step to avoid repeated build/lint/test cycles.</rule>
       <rule>Each step includes file paths and the exact change to make.</rule>
       <rule>Each step can run independently without relying on previous steps or hidden state.</rule>
@@ -63,9 +64,8 @@
 
   <noop_policy>
     <rule>Always include noop (boolean) and plan (array) in the response.</rule>
-    <rule>If work exists: noop=false (or omit) and include 1–3 plan items.</rule>
-    <rule>If no work exists: noop=true, plan=[], and provide a short reason.</rule>
-    <rule>When noop=true, do not invent plan items; the reason must summarize meaningful breadth of inspection.</rule>
-    <rule>Do not cite “limited inspection” or tool limitations as the noop reason.</rule>
+    <rule>For actionable work, set noop=false, include 1–3 plan items and explain their priority in reason.</rule>
+    <rule>Otherwise set noop=true and plan=[]. Summarize what you inspected and why you found no safe action.</rule>
+    <rule>Report gaps in coverage honestly. Never claim to have checked files you could not inspect.</rule>
   </noop_policy>
 </driftlock_prompt>

@@ -81,19 +81,6 @@ export function formatEvent(context: string, event: ThreadEvent): string {
   }
 }
 
-export function extractAgentText(event: ThreadEvent): string | null {
-  if (event.type !== "item.completed" && event.type !== "item.updated") {
-    return null;
-  }
-
-  const item = event.item;
-  if (isAgentMessage(item) && typeof item.text === "string") {
-    return item.text;
-  }
-
-  return null;
-}
-
 function isAgentMessage(item: ThreadItem): item is AgentMessageItem {
   return item.type === "agent_message";
 }
@@ -103,7 +90,7 @@ export const dynamicImport: <T>(specifier: string) => Promise<T> = (specifier) =
 
 function summarizeText(text: string, maxLen: number | null = 200): string {
   const cleaned = text.replace(/\s+/g, " ").trim();
-  return cleaned;
+  return maxLen && cleaned.length > maxLen ? cleaned.slice(0, maxLen) + "…" : cleaned;
 }
 
 function statusColor(status?: string): string {
@@ -206,15 +193,6 @@ export function formatCodexError(err: unknown): string {
     return `${raw}. Check that the Codex binary can run (node_modules/.bin/codex), CODEX_API_KEY is set, and the working directory is valid.`;
   }
   return raw;
-}
-
-export function parseJsonSafe(text: string | null): unknown | undefined {
-  if (!text) return undefined;
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return undefined;
-  }
 }
 
 export function createTurnTimeout(timeoutMs?: number): {

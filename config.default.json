@@ -1,8 +1,9 @@
 {
   "$schema": "./assets/schemas/config.schema.json",
-  "model": "gpt-5.2-codex",
+  "model": "auto",
   "reasoning": "medium",
   "qualityGate": {
+    "timeoutMs": 1200000,
     "build": { "enabled": true, "run": "npm run build" },
     "lint": { "enabled": true, "run": "npm run lint" },
     "test": { "enabled": true, "run": "npm run test" },
@@ -11,9 +12,8 @@
   "runBaselineQualityGate": true,
   "baselines": {
     "quality": {
-      "enabled": true,
+      "enabled": false,
       "path": "./assets/baselines/quality.md",
-      "model": "gpt-5.2-codex",
       "reasoning": "low",
       "maxAttempts": 3
     }
@@ -25,12 +25,11 @@
   "maxThreadLifetimeAttempts": 10,
   "turnTimeoutMs": 1200000,
   "pullRequest": {
-    "enabled": true,
+    "enabled": false,
     "gitHostSaas": "github",
     "formatter": {
       "path": "./assets/formatters/pull-request.md",
       "schema": "./assets/schemas/pull-request.schema.json",
-      "model": "gpt-5.1-codex-mini",
       "reasoning": "low"
     }
   },
@@ -84,17 +83,14 @@
   "validators": {
     "plan": {
       "path": "./assets/validators/plan.md",
-      "model": "gpt-5.1-codex-mini",
       "reasoning": "low"
     },
     "execute-step": {
       "path": "./assets/validators/execute-step.md",
-      "model": "gpt-5.1-codex-mini",
       "reasoning": "low"
     },
     "step": {
       "path": "./assets/validators/step.md",
-      "model": "gpt-5.1-codex-mini",
       "reasoning": "low"
     }
   },
@@ -102,13 +98,11 @@
     "plan": {
       "path": "./assets/formatters/plan.md",
       "schema": "./assets/schemas/plan.schema.json",
-      "model": "gpt-5.2-codex",
       "reasoning": "low"
     },
     "executeStep": {
       "path": "./assets/formatters/execute-step.md",
       "schema": "./assets/schemas/execute-step.schema.json",
-      "model": "gpt-5.2-codex",
       "fixRegressionPath": "./assets/formatters/execute-step-regression.md",
       "reasoning": "medium"
     }

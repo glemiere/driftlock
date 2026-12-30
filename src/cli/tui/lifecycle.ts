@@ -1,7 +1,7 @@
 import { KEY } from "./constants";
 import { disableAltScreen, enableAltScreen, shouldUseTui } from "./screen";
 import { computeLayout, visibleRows } from "./layout";
-import { render, scheduleRender } from "./render";
+import { scheduleRender } from "./render";
 import { state, requestExit, clearExitRequest } from "./state";
 import { initBorders, paintBorder, startRainbowBorder } from "./border";
 import type { Side } from "./types";

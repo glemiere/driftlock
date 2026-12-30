@@ -1,16 +1,12 @@
+import { runJsonTurn, startThread } from "../utils/codex-turn";
 import path from "path";
 import { readJsonFile, readTextFile } from "../../utils/fs";
 import type { ReasoningEffort } from "../config-loader";
 import {
   combinePrompts,
   combineWithCoreContext,
-  createTurnTimeout,
-  dynamicImport,
-  extractAgentText,
   formatCodexError,
-  formatEvent,
   normalizeModelReasoningEffort,
-  parseJsonSafe,
 } from "../utils/codex-utils";
 
 type StepMode = "apply" | "fix_regression";
@@ -100,11 +96,7 @@ export async function executePlanStep(
       thread.driftlock?.reasoning !== normalizedReasoning;
 
     if (shouldStartNewThread) {
-      const { Codex } = await dynamicImport<typeof import("@openai/codex-sdk")>(
-        "@openai/codex-sdk"
-      );
-      const codex = new Codex();
-      thread = codex.startThread({
+      thread = await startThread({
         model,
         modelReasoningEffort: normalizedReasoning,
         workingDirectory,
@@ -119,17 +111,11 @@ export async function executePlanStep(
       throw new Error("Failed to start Codex thread.");
     }
 
-    const streamed = await streamExecutorEvents(
-      thread.runStreamed.bind(thread),
-      combinedPrompt,
-      outputSchema,
-      mode,
-      turnTimeoutMs,
-      onEvent
+    parsed = await runJsonTurn<ExecutePlanStepResult>(
+      thread, combinedPrompt, outputSchema, `execute-step:${mode}`, turnTimeoutMs, onEvent
     );
-
-    latestAgentMessage = streamed.latestAgentMessage;
-    parsed = parseJsonSafe(latestAgentMessage) as ExecutePlanStepResult | undefined;
+    if (parsed.mode !== mode) throw new Error("Executor returned the wrong mode.");
+    latestAgentMessage = JSON.stringify(parsed);
   } catch (error) {
     const message = formatCodexError(error);
     onInfo?.(`[execute-step] Codex error: ${message}`);
@@ -173,54 +159,6 @@ function buildExcludedPathsBlock(excludePaths: string[], workingDirectory: strin
   return ["Excluded paths (do NOT touch):", "<excluded_paths>", ...lines, "</excluded_paths>"].join(
     "\n"
   );
-}
-
-async function streamExecutorEvents(
-  runStreamed: RunStreamed,
-  prompt: string,
-  outputSchema: unknown,
-  mode: StepMode,
-  turnTimeoutMs?: number,
-  onEvent?: (formatted: string, colorKey?: string) => void
-): Promise<{ latestAgentMessage: string | null }> {
-  const timeout = createTurnTimeout(turnTimeoutMs);
-  try {
-    const { events } = await runStreamed(prompt, {
-      outputSchema,
-      ...(timeout.signal ? { signal: timeout.signal } : {}),
-    });
-    let latestAgentMessage: string | null = null;
-
-    for await (const event of events) {
-      const formatted = formatEvent(`execute-step:${mode}`, event);
-      if (formatted && onEvent) {
-        onEvent(formatted);
-      }
-
-      const text = extractAgentText(event);
-      if (text) {
-        latestAgentMessage = text;
-        const parsed = parseJsonSafe(text) as Partial<ExecutePlanStepResult> | undefined;
-        if (
-          parsed &&
-          typeof parsed === "object" &&
-          typeof parsed.success === "boolean" &&
-          typeof parsed.mode === "string"
-        ) {
-          return { latestAgentMessage: text };
-        }
-      }
-    }
-
-    return { latestAgentMessage };
-  } catch (error) {
-    if (timeout.didTimeout() && timeout.timeoutMs) {
-      throw new Error(`Codex turn timed out after ${timeout.timeoutMs}ms.`);
-    }
-    throw error;
-  } finally {
-    timeout.clear();
-  }
 }
 
 function enforceExcludes(

@@ -1,199 +1,163 @@
-import { loadConfig } from "../../core/config-loader";
-import { runAuditLoop } from "../../core/orchestrator";
-import { tui } from "../tui";
-import {
-  assertCleanWorkingTree,
-  ensureDriftlockBranch,
-  restoreBranch,
-  openPullRequest,
-} from "../../core/git/git-manager";
-import { summarizePullRequest } from "../../core/git/pull-request-summary";
-import {
-  resolvePullRequestModel,
-  resolvePullRequestReasoning,
-} from "../../core/utils/model-resolver";
 import path from "node:path";
 import os from "node:os";
-import { promises as fs } from "node:fs";
-import { runCommand } from "../../core/utils/run-commands";
+import { mkdtemp } from "node:fs/promises";
+import { loadConfig } from "../../core/config-loader";
+import { runAuditLoop, createAuditResult, type AuditOptions } from "../../core/orchestrator";
+import { assertPlanRisk } from "../../core/plan/plan-utils";
+import { selectAuditors } from "../../core/plan/planner";
+import { TurnBudget, type RunLimits } from "../../core/utils/codex-turn";
+import { tui } from "../tui";
+import {
+  assertCleanWorkingTree, ensureDriftlockBranch, restoreBranch, pushBranch, openPullRequest,
+  type GitContext,
+} from "../../core/git/git-manager";
+import { summarizePullRequest } from "../../core/git/pull-request-summary";
+import { resolvePullRequestModel, resolvePullRequestReasoning } from "../../core/utils/model-resolver";
+import { prepareFocus, readReviewedPlan } from "./review";
+import { formatDigest, saveDigest } from "./persist";
 
-type AuditCommandOptions = {
+type AuditCommandOptions = AuditOptions & RunLimits & {
   debug?: boolean;
+  pr?: boolean;
+  path?: string[];
+  since?: string;
+  maxTurns?: number;
+  report?: string;
 };
 
-async function resolveGitExcludePath(cwd: string): Promise<string | null> {
-  const result = await runCommand("git rev-parse --git-path info/exclude", cwd);
-  if (!result.ok) return null;
-  const gitPath = result.stdout.trim();
-  if (!gitPath) return null;
-  return path.resolve(cwd, gitPath);
-}
-
-async function ensureGitExcludePattern(cwd: string, pattern: string): Promise<boolean> {
-  const excludePath = await resolveGitExcludePath(cwd);
-  if (!excludePath) return false;
-
-  try {
-    let content = "";
-    try {
-      content = await fs.readFile(excludePath, "utf8");
-    } catch {
-      content = "";
-    }
-
-    const existing = new Set(
-      content
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-    );
-    if (existing.has(pattern)) return true;
-
-    const prefix = content.length > 0 && !content.endsWith("\n") ? "\n" : "";
-    await fs.mkdir(path.dirname(excludePath), { recursive: true });
-    await fs.appendFile(excludePath, `${prefix}${pattern}\n`, "utf8");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function isGitIgnored(cwd: string, target: string): Promise<boolean> {
-  const result = await runCommand(`git check-ignore -q -- ${target}`, cwd);
-  return result.ok;
-}
-
-async function isGitTracked(cwd: string, target: string): Promise<boolean> {
-  const result = await runCommand(`git ls-files --error-unmatch -- ${target}`, cwd);
-  return result.ok;
-}
-
-async function resolveDebugLogPath(cwd: string): Promise<string> {
-  const preferredFile = "output.txt";
-
-  if (!(await isGitTracked(cwd, preferredFile))) {
-    await ensureGitExcludePattern(cwd, preferredFile);
-    if (await isGitIgnored(cwd, preferredFile)) {
-      return path.join(cwd, preferredFile);
-    }
-  }
-
-  const driftlockDir = ".driftlock";
-  const fallback = path.join(cwd, driftlockDir, "output.txt");
-  await ensureGitExcludePattern(cwd, `${driftlockDir}/`);
-  if (await isGitIgnored(cwd, driftlockDir)) {
-    return fallback;
-  }
-
-  return path.join(os.tmpdir(), `driftlock-output-${Date.now()}.txt`);
-}
-
-export async function runAuditCommand(
-  auditorsArg?: string,
-  options?: AuditCommandOptions,
-  ..._rest: unknown[]
-): Promise<void> {
-  tui.init();
-  tui.setTitle("Driftlock Audit");
-
+export async function runAuditCommand(list?: string, options: AuditCommandOptions = {}): Promise<void> {
+  const started = Date.now();
+  const { persist, reserve, deadline, maxTokens } = options;
+  const config = await loadConfig({ pullRequest: options.pr ?? (persist ? false : undefined) });
+  const auditors = selectAuditors(config, list);
   const cwd = process.cwd();
-  const debugEnabled = Boolean(options?.debug);
-  let debugLogPath: string | null = null;
-  let gitContext: Awaited<ReturnType<typeof ensureDriftlockBranch>> = {};
-  let config: Awaited<ReturnType<typeof loadConfig>> | null = null;
-  let outcome: Awaited<ReturnType<typeof runAuditLoop>> | null = null;
-
-  try {
-    if (debugEnabled) {
-      try {
-        debugLogPath = await resolveDebugLogPath(cwd);
-        tui.enableDebugLogFile(debugLogPath);
-        tui.logLeft(`Debug log enabled: ${debugLogPath}`, "success");
-      } catch (error) {
-        debugLogPath = null;
-        const message = error instanceof Error ? error.message : String(error);
-        tui.logLeft(`Failed to enable debug log file: ${message}`, "warn");
-      }
-    }
-
-    const loadedConfig = await loadConfig();
-    config = loadedConfig;
-
-    const auditors =
-      auditorsArg && auditorsArg.trim().length > 0
-        ? auditorsArg
-            .split(",")
-            .map((name) => name.trim())
-            .filter(Boolean)
-        : Object.entries(loadedConfig.auditors)
-            .filter(([, auditor]) => auditor.enabled)
-            .map(([name]) => name);
-
-    const invalidAuditors = auditors.filter(
-      (name) =>
-        !loadedConfig.auditors[name] || loadedConfig.auditors[name].enabled === false
-    );
-
-    if (invalidAuditors.length > 0) {
-      throw new Error(
-        `Unknown or disabled auditor(s): ${invalidAuditors.join(", ")}`
-      );
-    }
-
-    if (auditors.length === 0) {
-      console.log("No auditors selected or enabled to run.");
+  await assertCleanWorkingTree(cwd);
+  const runOptions: AuditOptions = {
+    persist, rounds: options.rounds, maxCommits: options.maxCommits, maxRisk: options.maxRisk,
+  };
+  let expectedHead: string | null = null;
+  if (options.report !== undefined) {
+    if (auditors.length !== 1) throw new Error("Choose one auditor to apply.");
+    const saved = await readReviewedPlan(options.report, auditors[0], config.exclude);
+    assertPlanRisk(saved.reviewedPlan, options.maxRisk);
+    runOptions.reviewedPlan = saved.reviewedPlan;
+    runOptions.focus = saved.focus;
+    expectedHead = saved.head;
+  } else if (options.path || options.since !== undefined) {
+    const { scope, focus, empty } = await prepareFocus({ ...options, exclude: config.exclude });
+    if (empty) {
+      console.log("No files in scope. No branch created or Codex calls made.");
       return;
     }
+    runOptions.focus = focus;
+    expectedHead = scope.head;
+  }
 
-    await assertCleanWorkingTree(cwd);
-    gitContext = await ensureDriftlockBranch(cwd);
-
-    const headerInfo = `auditors: ${auditors.join(", ")}`;
-    tui.setHeaderInfo(headerInfo);
-    tui.logLeft(`Running Driftlock audit for: ${auditors.join(", ")}`);
-
-    outcome = await runAuditLoop(auditors, loadedConfig, gitContext);
+  const budget = new TurnBudget(options.maxTurns ?? 60, { reserve, deadline, maxTokens });
+  let ctx: GitContext = {};
+  const outcome = createAuditResult();
+  if (persist) {
+    await budget.checkReserve();
+    if (budget.stopReason) {
+      outcome.exitReason = budget.stopReason;
+      console.log(formatDigest(outcome, budget, started, auditors, ctx));
+      if (budget.usageError) process.exitCode = 1;
+      return;
+    }
+    runOptions.onProgress = (round, name, commits) => {
+      tui.setHeaderInfo(`Pass ${round} · ${name} · ${commits} commits · ${budget.turns}/${budget.maxTurns} turns`);
+    };
+  }
+  tui.init();
+  try {
+    if (options.debug) {
+      const log = path.join(await mkdtemp(path.join(os.tmpdir(), "driftlock-")), "audit.log");
+      tui.enableDebugLogFile(log);
+      tui.logLeft(`Debug log: ${log}`);
+    }
+    tui.setTitle(persist ? "Driftlock Persist" : "Driftlock Audit");
+    tui.setHeaderInfo(`${auditors.join(", ")} · ${budget.maxTurns} turns · ${config.pullRequest.enabled ? "PR" : "local"}`);
+    if (persist) {
+      const controls = [
+        config.pullRequest.enabled ? "PR enabled" : "Local only",
+        deadline && `Until ${new Date(deadline).toLocaleString()}`,
+        reserve && `${reserve}% reserve`, maxTokens && `${maxTokens} tokens`,
+        options.maxCommits && `${options.maxCommits} commits`,
+      ].filter(Boolean).join(" · ");
+      tui.setFooterInfo(`q to stop after this auditor · ${controls}`);
+      tui.logLeft(`Persist · ${auditors.join(", ")} · ${budget.maxTurns} turns · ${controls}`);
+    }
+    ctx = await ensureDriftlockBranch(cwd);
+    if (expectedHead && ctx.originalHead !== expectedHead) throw new Error("HEAD changed during setup.");
+    await budget.run(() => runAuditLoop(auditors, config, ctx, runOptions, outcome));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    outcome.notes.set("Session", message);
+    tui.logLeft(message, "error");
     process.exitCode = 1;
-    if (!(error instanceof Error && error.name === "BaselineQualityGateError")) {
-      tui.logLeft(message, "error");
-    }
   } finally {
-    await restoreBranch(gitContext, cwd);
-    tui.shutdown();
-
-    if (
-      config &&
-      outcome &&
-      gitContext.branch &&
-      config.pullRequest.enabled &&
-      outcome.committedPlans.length > 0
-    ) {
-      const info = (text: string) => console.log(text);
-      const prSummary = await summarizePullRequest({
-        model: resolvePullRequestModel(config),
-        reasoning: resolvePullRequestReasoning(config),
-        workingDirectory: cwd,
-        formatterPath: config.pullRequest.formatter.path,
-        schemaPath: config.pullRequest.formatter.schema,
-        turnTimeoutMs: config.turnTimeoutMs,
-        branch: gitContext.branch,
-        baseBranch: gitContext.originalBranch,
-        committedPlans: outcome.committedPlans,
-        onEvent: (text) => console.log(text),
-        onInfo: info,
-      });
-
-      await openPullRequest(gitContext, cwd, {
-        title: prSummary?.title,
-        body: prSummary?.body,
-        baseBranch: gitContext.originalBranch,
-      });
-    }
-
-    if (debugLogPath) {
+    try {
+      await restoreBranch(ctx, cwd);
+    } catch (error) {
+      process.exitCode = 1;
+      const message = `Could not restore checkout. Inspect ${ctx.branch} before continuing. ${error}`;
+      outcome.exitReason = "failed";
+      outcome.notes.set("Checkout", message);
+      tui.logLeft(message, "error");
+    } finally {
+      tui.shutdown();
       await tui.disableDebugLogFile();
     }
   }
+
+  const { failures, committedPlans, exitReason } = outcome;
+  if (persist) {
+    const digest = formatDigest(outcome, budget, started, auditors, ctx);
+    console.log(digest);
+    if (ctx.branch) {
+      try {
+        console.log(`Digest saved to ${await saveDigest(cwd, ctx.branch, digest)}`);
+      } catch (error) {
+        console.error(`Could not save digest. ${error}`);
+      }
+    }
+  } else {
+    console.log(`Driftlock · ${exitReason} · ${committedPlans.length} commits · ${budget.turns}/${budget.maxTurns} turns · ${budget.inputTokens} in / ${budget.outputTokens} out`);
+    if (committedPlans.length) console.log(`Review changes with git show ${ctx.branch} or git diff ${ctx.originalHead}..${ctx.branch}`);
+  }
+  if (exitReason === "user_exit" && tui.getExitReason() !== "q") {
+    process.exitCode = tui.getExitReason() === "SIGTERM" ? 143 : 130;
+  }
+  if (failures.length || exitReason === "usage_unavailable" || (!persist && exitReason === "turn_limit")) {
+    if (failures.length) console.error(`Failed auditors: ${failures.join(", ")}`);
+    process.exitCode = 1;
+  }
+  if (process.exitCode || exitReason === "user_exit" || !config.pullRequest.enabled || !committedPlans.length) return;
+  if (!ctx.originalBranch) throw new Error("No base branch for the PR. Commits remain local.");
+  if (!(await pushBranch(ctx, cwd))) throw new Error("Push failed. Commits remain local.");
+
+  // A persist run can end at the exact time or usage limit. Publish the
+  // verified commit list without needing an extra Codex call.
+  if (persist) {
+    await openPullRequest(ctx, cwd, {
+      title: `Driftlock · ${committedPlans.length} improvements`,
+      body: committedPlans.map(plan => `- ${plan.commitMessage}`).join("\n"),
+      baseBranch: ctx.originalBranch,
+    });
+    return;
+  }
+  const summary = await budget.run(() => summarizePullRequest({
+    model: resolvePullRequestModel(config),
+    reasoning: resolvePullRequestReasoning(config),
+    workingDirectory: cwd,
+    formatterPath: config.pullRequest.formatter.path,
+    schemaPath: config.pullRequest.formatter.schema,
+    turnTimeoutMs: config.turnTimeoutMs,
+    branch: ctx.branch,
+    baseBranch: ctx.originalBranch,
+    committedPlans,
+    onInfo: console.log,
+  }));
+  console.log(`Including PR summary · ${budget.turns}/${budget.maxTurns} turns · ${budget.inputTokens} in / ${budget.outputTokens} out`);
+  await openPullRequest(ctx, cwd, { ...summary, baseBranch: ctx.originalBranch });
 }

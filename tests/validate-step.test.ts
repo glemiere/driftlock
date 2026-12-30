@@ -1,76 +1,18 @@
-import fs from "fs";
-import os from "os";
-import path from "path";
-import { jest } from "@jest/globals";
 import { validateStep } from "../src/core/step/validate-step";
+import { asset, fakeCodex } from "./codex-fixture";
 
-const mockRunStreamed = jest.fn();
-
-jest.mock("../src/core/utils/codex-utils", () => {
-  const actual = jest.requireActual<typeof import("../src/core/utils/codex-utils")>(
-    "../src/core/utils/codex-utils"
-  );
-  return {
-    ...actual,
-    dynamicImport: jest.fn(async () => ({
-      Codex: class {
-        startThread() {
-          return { flag: "thread", runStreamed: mockRunStreamed };
-        }
-      },
-    })),
-  };
-});
-
-describe("validateStep", () => {
-  let validatorPath: string;
-  let schemaPath: string;
-  let tmpDir: string;
-
-  beforeEach(() => {
-    mockRunStreamed.mockReset();
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driftlock-validatestep-"));
-    validatorPath = path.join(tmpDir, "validator.md");
-    schemaPath = path.join(tmpDir, "schema.json");
-    fs.writeFileSync(validatorPath, "Validator prompt");
-    const schema = {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        valid: { type: "boolean" },
-        reason: { type: "string" },
-      },
-      required: ["valid"],
-    };
-    fs.writeFileSync(schemaPath, JSON.stringify(schema, null, 2));
+it("returns the completed step validation", async () => {
+  const answer = { valid: true, reason: "ok" };
+  const sdk = fakeCodex(answer);
+  const result = await validateStep({
+    stepDescription: "Do something",
+    executorResult: { success: true },
+    codeSnapshots: { "src/file.ts": "// code" },
+    validatorPath: asset("validators/step.md"),
+    validateSchemaPath: asset("schemas/validate-plan.schema.json"),
+    model: "test-model",
+    workingDirectory: process.cwd(),
   });
-
-  it("returns parsed validation result", async () => {
-    mockRunStreamed.mockImplementation(function runStreamed(this: { flag: string }) {
-      if (this.flag !== "thread") {
-        throw new Error("this context was not preserved");
-      }
-      return {
-        events: (async function* () {
-          yield {
-            type: "item.completed",
-            item: { type: "agent_message", text: JSON.stringify({ valid: true, reason: "ok" }) },
-          };
-        })(),
-      };
-    });
-
-    const result = await validateStep({
-      stepDescription: "Do something",
-      executorResult: { success: true },
-      codeSnapshots: { "src/file.ts": "// code" },
-      validatorPath,
-      validateSchemaPath: schemaPath,
-      model: "test-model",
-      workingDirectory: process.cwd(),
-    });
-
-    expect(result).toEqual({ valid: true, reason: "ok" });
-    expect(mockRunStreamed).toHaveBeenCalledTimes(1);
-  });
+  expect(result).toEqual(answer);
+  expect(sdk.runStreamed).toHaveBeenCalledTimes(1);
 });

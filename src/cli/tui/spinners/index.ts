@@ -4,7 +4,7 @@ type SpinnerName = keyof typeof spinners;
 
 export type SpinnerOptions = {
   text?: string;
-  stream?: NodeJS.WriteStream;
+  stream?: NodeJS.WriteStream | null;
   onFrame?: (line: string) => void;
   onFirstFrame?: (line: string) => void;
 };
@@ -27,7 +27,7 @@ export function spinner(name: SpinnerName = "dots", options: SpinnerOptions = {}
     throw new Error(`Unknown spinner "${String(name)}". Available: ${available}`);
   }
 
-  const stream = options.stream ?? process.stderr;
+  const stream = options.stream === undefined ? process.stderr : options.stream;
   const text = options.text || "";
 
   if ((!stream || !stream.isTTY) && !options.onFrame) {
@@ -58,6 +58,7 @@ export function spinner(name: SpinnerName = "dots", options: SpinnerOptions = {}
   render();
 
   const clearLine = () => {
+    if (!stream?.isTTY) return;
     if (typeof stream.clearLine === "function") {
       stream.clearLine(0);
     } else {

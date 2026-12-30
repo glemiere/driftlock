@@ -1,33 +1,17 @@
 import path from "path";
 import { promises as fs } from "node:fs";
+import { stripVTControlCharacters } from "node:util";
 import { tui } from "../../cli/tui";
-import {
-  runBuild,
-  runLint,
-  runTest,
-  summarizeQualityFailure,
-} from "./quality-gate";
-import type { DriftlockConfig } from "../config-loader";
+import { runQualityCommand, summarizeQualityFailure } from "./quality-gate";
 import type {
   QualityStage,
   QualityStageContext,
   QualityStageName,
   StepQualityGateResult,
 } from "../types/orchestrator.types";
-import { runCommand, type CommandResult } from "../utils/run-commands";
-
-export const assetsPath = (...segments: string[]): string =>
-  path.resolve(__dirname, "..", "..", "..", "assets", ...segments);
+import type { CommandResult } from "../utils/run-commands";
 
 const PRETTIER_LINT_REGEX = /prettier\/prettier/i;
-const TEST_RUNNER_STARTUP_REGEXES = [
-  /test runner failed to start/i,
-  /failed to start plugin worker/i,
-  /nx failed to start plugin worker/i,
-  /failed to start worker process/i,
-  /worker process failed to start/i,
-  /could not start plugin worker/i,
-];
 
 export function createTestFailureCondenser(
   artifactsDirectory: string
@@ -51,10 +35,10 @@ export function createTestFailureCondenser(
         "Test failure logs captured (untrusted). Prefer targeted searches (e.g. lines starting with `FAIL` or `●`).",
         `<untrusted_log trust="untrusted" stream="stdout" path="${escapeXmlAttribute(
           stdoutPath
-        )}" bytes="${String((stdout || "").length)}" />`,
+        )}" bytes="${Buffer.byteLength(stdout)}" />`,
         `<untrusted_log trust="untrusted" stream="stderr" path="${escapeXmlAttribute(
           stderrPath
-        )}" bytes="${String((stderr || "").length)}" />`,
+        )}" bytes="${Buffer.byteLength(stderr)}" />`,
         highlights.length > 0 ? `Highlights:\n${highlights.map((l) => `- ${l}`).join("\n")}` : "",
       ]
         .filter(Boolean)
@@ -70,9 +54,10 @@ function escapeXmlAttribute(value: string): string {
 }
 
 function extractFailureHighlights(stdout: string, stderr: string): string[] {
-  const combined = `${stdout || ""}\n${stderr || ""}`;
+  const combined = stripVTControlCharacters(`${stdout || ""}\n${stderr || ""}`);
   const lines = combined.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const patterns: RegExp[] = [/^fail\s+/i, /^●\s+/, /\b(assertionerror|expect\(|received:|expected:)\b/i];
+  const patterns: RegExp[] = [/^fail\s+/i, /^●\s+/, /\b(assertionerror|expect\(|received:|expected:)/i];
+  const clip = (line: string) => line.length > 240 ? `${line.slice(0, 237)}...` : line;
 
   const hits: string[] = [];
   const seen = new Set<string>();
@@ -80,13 +65,14 @@ function extractFailureHighlights(stdout: string, stderr: string): string[] {
   for (const line of lines) {
     if (hits.length >= 20) break;
     if (!patterns.some((pattern) => pattern.test(line))) continue;
-    const clipped = line.length > 240 ? `${line.slice(0, 237)}...` : line;
+    const clipped = clip(line);
     if (seen.has(clipped)) continue;
     seen.add(clipped);
     hits.push(clipped);
   }
 
-  return hits;
+  // Keep a human-readable reason even if the runner failed before executing tests.
+  return hits.length ? hits : lines.slice(-5).map(clip);
 }
 
 function isPrettierLintFailure(result: CommandResult): boolean {
@@ -95,47 +81,42 @@ function isPrettierLintFailure(result: CommandResult): boolean {
   return PRETTIER_LINT_REGEX.test(stdout) || PRETTIER_LINT_REGEX.test(stderr);
 }
 
-function isTestRunnerStartupFailure(result: CommandResult): boolean {
-  const stdout = result.stdout || "";
-  const stderr = result.stderr || "";
-  const combined = `${stdout}\n${stderr}`;
-  return TEST_RUNNER_STARTUP_REGEXES.some((pattern) => pattern.test(combined));
-}
-
 function shellEscape(value: string): string {
-  if (value.length === 0) return "''";
-  const escaped = value.replace(/'/g, "'\"'\"'");
+  const file = value.startsWith("-") ? `./${value}` : value;
+  if (process.platform === "win32") return `"${file}"`;
+  const escaped = file.replace(/'/g, "'\"'\"'");
   return `'${escaped}'`;
 }
 
 function buildLintAutoFixCommand(template: string, files: string[]): string | null {
   const uniqueFiles = Array.from(new Set(files.filter(Boolean)));
   if (uniqueFiles.length === 0) return null;
+  if (process.platform === "win32" && uniqueFiles.some((file) => /["%!\r\n]/.test(file))) {
+    return null;
+  }
   const escaped = uniqueFiles.map(shellEscape).join(" ");
   if (!escaped) return null;
   if (template.includes("{files}")) {
-    return template.replace("{files}", escaped);
+    return template.replace("{files}", () => escaped);
   }
   return `${template} ${escaped}`;
 }
 
-async function runLintAutoFix(
-  cmd: string,
-  cwd: string,
-  onStdout?: (chunk: string) => void,
-  onStderr?: (chunk: string) => void
-): Promise<CommandResult> {
-  return runCommand(cmd, cwd, { env: { CI: process.env.CI ?? "true" }, onStdout, onStderr });
-}
-
 export function createQualityStages(context: QualityStageContext): QualityStage[] {
-  const streamLogger = (stageName: QualityStageName) => {
-    return (stream: "stdout" | "stderr", chunk: string) => {
-      const lines = chunk.split(/\r?\n/).filter(Boolean);
-      for (const line of lines) {
-        tui.logRight(`[${stageName}] ${stream}: ${line}`);
+  const gate = context.config.qualityGate;
+  const run = (name: QualityStageName, cmd = gate[name].run) => {
+    const log = (stream: "stdout" | "stderr", chunk: string) => {
+      for (const line of stripVTControlCharacters(chunk).split(/\r?\n/)) {
+        if (line) tui.logRight(`[${name}] ${stream}: ${line}`);
       }
     };
+    return runQualityCommand(
+      cmd,
+      context.cwd,
+      (chunk) => log("stdout", chunk),
+      (chunk) => log("stderr", chunk),
+      gate.timeoutMs
+    );
   };
 
   const summarizeStage = (
@@ -148,76 +129,45 @@ export function createQualityStages(context: QualityStageContext): QualityStage[
   const touchedFiles = Array.from(
     new Set((context.touchedFiles ?? []).filter(Boolean))
   );
-  const lintAutoFix = context.config.qualityGate.lintAutoFix;
-  const lintCommand = context.config.qualityGate.lint.run;
-
   const maybeAutoFixLint = async (
     result: CommandResult
   ): Promise<CommandResult | null> => {
-    if (!lintAutoFix) return null;
+    if (!gate.lintAutoFix) return null;
     if (!isPrettierLintFailure(result)) return null;
-    const cmd = buildLintAutoFixCommand(lintAutoFix, touchedFiles);
+    const cmd = buildLintAutoFixCommand(gate.lintAutoFix, touchedFiles);
     if (!cmd) return null;
 
     tui.logLeft(
       `[lint] attempting auto-fix for prettier/prettier on ${touchedFiles.length} file(s).`,
       "warn"
     );
-    const fixResult = await runLintAutoFix(
-      cmd,
-      context.cwd,
-      (chunk) => streamLogger("lint")("stdout", chunk),
-      (chunk) => streamLogger("lint")("stderr", chunk)
-    );
+    const fixResult = await run("lint", cmd);
     if (!fixResult.ok) {
       tui.logLeft("[lint] auto-fix command failed.", "warn");
       return fixResult;
     }
 
-    return runLint(
-      lintCommand,
-      context.cwd,
-      (chunk) => streamLogger("lint")("stdout", chunk),
-      (chunk) => streamLogger("lint")("stderr", chunk)
-    );
+    return run("lint");
   };
 
   return [
     {
       name: "build",
-      enabled: context.config.qualityGate.build.enabled,
-      run: () =>
-        runBuild(
-          context.config.qualityGate.build.run,
-          context.cwd,
-          (chunk) => streamLogger("build")("stdout", chunk),
-          (chunk) => streamLogger("build")("stderr", chunk)
-        ),
+      enabled: gate.build.enabled,
+      run: () => run("build"),
       buildFailureDetail: summarizeStage("build"),
     },
     {
       name: "lint",
-      enabled: context.config.qualityGate.lint.enabled,
-      run: () =>
-        runLint(
-          lintCommand,
-          context.cwd,
-          (chunk) => streamLogger("lint")("stdout", chunk),
-          (chunk) => streamLogger("lint")("stderr", chunk)
-        ),
+      enabled: gate.lint.enabled,
+      run: () => run("lint"),
       buildFailureDetail: summarizeStage("lint"),
       retryOnFailure: maybeAutoFixLint,
     },
     {
       name: "test",
-      enabled: context.config.qualityGate.test.enabled,
-      run: () =>
-        runTest(
-          context.config.qualityGate.test.run,
-          context.cwd,
-          (chunk) => streamLogger("test")("stdout", chunk),
-          (chunk) => streamLogger("test")("stderr", chunk)
-        ),
+      enabled: gate.test.enabled,
+      run: () => run("test"),
       buildFailureDetail: async (result: CommandResult) =>
         buildTestFailureDetail(result, context.onCondenseTestFailure),
     },
@@ -234,15 +184,7 @@ export async function runQualityStages(
     let result = await stage.run();
     if (result.ok) continue;
 
-    if (stage.name === "test" && isTestRunnerStartupFailure(result)) {
-      tui.logLeft(
-        `[${auditorName}] test runner failed to start; treating as soft warning and skipping test gate.`,
-        "warn"
-      );
-      continue;
-    }
-
-    if (stage.retryOnFailure) {
+    if (!result.timedOut && stage.retryOnFailure) {
       const retried = await stage.retryOnFailure(result);
       if (retried) {
         result = retried;
@@ -265,13 +207,14 @@ export async function buildTestFailureDetail(
   result: CommandResult,
   onCondenseTestFailure?: (stdout: string, stderr: string) => Promise<string | undefined>
 ): Promise<string> {
+  if (result.timedOut) return summarizeQualityFailure("test", result);
   const condensed = await maybeCondenseTestFailure(
     onCondenseTestFailure,
     result.stdout,
     result.stderr
   );
   if (condensed) {
-    return condensed;
+    return `stage=test code=${result.code}\n${condensed}`;
   }
 
   const baseSummary = summarizeQualityFailure("test", result) || "unknown failure";
@@ -295,4 +238,45 @@ export async function maybeCondenseTestFailure(
   } catch {
     return undefined;
   }
+}
+
+export async function runStepQualityGate(args: QualityStageContext & {
+  auditorName: string;
+  stepLabel: string;
+  maxAttempts?: number;
+}): Promise<StepQualityGateResult> {
+  const { auditorName, stepLabel, config, cwd, onCondenseTestFailure, touchedFiles } = args;
+
+  tui.logLeft(`[${auditorName}] quality gate for ${stepLabel}`, "accent");
+  const stages = createQualityStages({ config, cwd, onCondenseTestFailure, touchedFiles });
+  const configuredMaxAttempts =
+    typeof args.maxAttempts === "number" ? args.maxAttempts : config.maxValidationRetries;
+  const maxAttempts = Math.max(configuredMaxAttempts || 1, 1);
+
+  let lastFailureContext: string | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    tui.logLeft(
+      `[${auditorName}] quality gate attempt ${attempt}/${maxAttempts} for ${stepLabel}`
+    );
+
+    const gateResult = await runQualityStages(auditorName, stages);
+    if (gateResult.passed) {
+      tui.logLeft(`[${auditorName}] quality gate passed for ${stepLabel}.`, "success");
+      return { passed: true };
+    }
+
+    lastFailureContext =
+      gateResult.additionalContext ||
+      `Quality gate failed during attempt ${attempt}/${maxAttempts} (build/lint/test).`;
+
+    if (attempt < maxAttempts) {
+      tui.logLeft(
+        `[${auditorName}] quality gate failed (attempt ${attempt}/${maxAttempts}); retrying.`,
+        "warn"
+      );
+    }
+  }
+
+  return { passed: false, additionalContext: lastFailureContext || "build/lint/test failed" };
 }

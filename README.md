@@ -1,234 +1,165 @@
-# Table of Contents
+# Driftlock
 
-- [Overview](#overview)
-- [Getting Started](#getting-started)
-  - [Prerequisites](#prerequisites)
-  - [Config](#config)
-- [Auditors](#auditors)
-    - [Default Auditors](#default-auditors)
-- [Validators](#validators)
-    - [Default Validators](#default-validators)
-    - [Validator Workflow](#validator-workflow)
-- [Formatters](#formatters)
-- [Schemas](#schemas)
-    - [Plan Schema](#plan-schema)
-    - [Config Schema](#config-schema)
+Driftlock helps teams spot code drift across a stream of AI-assisted changes. Check a diff locally, ask specialized Codex reviewers for evidence, and choose which fixes to run on a separate branch.
 
-# Overview
-Driftlock is the implementation of a new type of tooling: an AI Orchestrator designed to fight entropy in your codebase, implemented as a standalone tool following the POC and research described in this article published in Q4 2025: [Software and Thermodynamics: A Change of Paradigm in the Era of AI](https://will.lemiere.io/articles/software-and-thermodynamics-a-change-of-paradigm-in-the-era-of-ai).
+| Command | What you get | Writes to the checkout | Uses Codex |
+| --- | --- | --- | --- |
+| `scan` | Source findings and Git activity, optionally compared with a commit | No | No |
+| `review` | Validated plans with evidence, affected files, risk and steps | No | Yes, read-only threads |
+| `apply` | One selected plan revalidated against the reviewed commit | Yes | Yes |
+| `audit` | A bounded run that plans, applies and checks changes | Yes | Yes |
+| `persist` | Repeated cleanup passes during downtime, with a saved digest | Yes | Yes |
+| `init` | A full configuration template | Config only | No |
 
-# Getting Started
+## Try it locally
 
-## Prerequisites
+Use Node.js 22 or newer and Git. From this checkout, run the following to install dependencies, build the CLI and scan your uncommitted changes.
 
-As of today, you need to have both the git CLI and the codex CLI installed on your machine to be able to run this software. Later, I will add more frictionless and diverse ways to authenticate with these two dependencies as needed. If you need that, feel free to contribute.
-
-## Config
-
-Start by creating a `driftlock.config.json` at the root of your project. It allows you to modify the default configuration, for example:
-
-To generate a full config template, run:
-
-`driftlock init`
-
+```sh
+npm ci
+node dist/cli/index.js scan --since HEAD
+node dist/cli/index.js scan --format html > /tmp/driftlock.html
 ```
+
+Open the HTML file locally. Filter by rule, severity or file, select a location to copy it, or use **Copy brief** to give your coding agent the findings on the current page. The report is self-contained. No server or Codex account is needed.
+
+To try this build on another project, run `npm link` from this checkout and then run `driftlock` from that project's Git root. The examples below assume the command is on your PATH. An existing Codex login is needed for the AI commands. The SDK supplies its Codex executable. GitHub CLI is only needed for PR automation.
+
+## Put downtime to work
+
+Run `driftlock persist security` to spend a session on security fixes. Choose one auditor, a comma-separated list, or omit the list to cycle through all enabled auditors. Custom auditors work the same way.
+
+```sh
+driftlock persist security
+driftlock persist security,reliability --max-commits 5
+driftlock persist complexity,modularity --path packages/api --for 3h
+driftlock persist --until 08:00 --reserve 20% --max-turns 200
+```
+
+Start in a clean, trusted Git checkout with the project's build, lint and test commands configured. Leave the process running in the foreground. Use a separate worktree if you plan to keep editing. Each accepted plan gets a commit on the same local `driftlock/*` branch. Each new pass sees the updated code.
+
+**Stopping rules.** The first limit reached wins. A full pass without a commit ends the session early. Press `q` in the terminal UI to finish the current auditor and stop. Driftlock never waits for your quota to reset.
+
+| Option | Effect |
+| --- | --- |
+| `--for 1h30m` | Set a duration in hours, minutes or seconds |
+| `--until 08:00` | Use the next occurrence of a 24-hour local time. Choose this or `--for`. |
+| `--max-commits 20` | Stop after 20 verified plans |
+| `--max-turns 200` | Allow up to 200 Codex calls across all passes. Defaults to 60, including validators and retries. |
+| `--max-tokens 500000` | Count reported input plus output tokens. Cached input is included once. |
+| `--reserve 20%` | Stop when any available primary or secondary window of the default Codex quota has 20% or less remaining |
+
+Time, token and reserve limits are checked between Codex calls. An active turn can cross a threshold. Quality checks and cleanup can finish afterward. `--reserve` queries the [Codex app server](https://developers.openai.com/codex/app-server/) before branch creation and each turn. It requires an account that reports usage windows. If the reading fails, Driftlock stops. Account percentages include other activity and can change at reset. Token totals measure this run and do not predict subscription charges.
+
+**Keeping the loop useful.** Planners get recent outcomes and a prompt to inspect untouched modules within scope. Repeating the same action on the same files skips that proposal. Driftlock also rejects a staged snapshot that would return the entire repository to an earlier state in this session. These checks cannot detect every partial reversal. A failed auditor sits out later passes. Other selected auditors can continue after a clean rollback.
+
+**Reviewing the result.** The terminal digest lists commits, stop reasons, token usage and a Git comparison command. After a branch is created, a copy is saved in the worktree's Git directory under `driftlock/runs/`. A normal limit stop exits successfully. An unfinished edit is rolled back and reported as a failure. Unexpected paths or checkout movement stop automated cleanup for inspection. Earlier commits remain available.
+
+The [audit safeguards](#run-an-autonomous-audit) apply, including `--since`, `--path`, and the default medium risk ceiling. Persist skips automatic baseline repairs and stays local even if a project enables PRs for audits. Pass `--pr` explicitly to publish after a successful session. The PR lists the commits without spending another turn.
+
+## Gate new drift in CI
+
+```sh
+driftlock scan --since origin/main --fail-on medium
+driftlock scan --since origin/main --format sarif > /tmp/driftlock.sarif
+driftlock scan --path packages/api --path packages/shared --format json
+```
+
+Without `--since`, results cover all selected source files in the working tree. With it, Driftlock compares a specific Git commit with the current working tree, including staged, unstaged and non-ignored untracked files. Make sure CI has fetched the base. For a feature branch, use `--since "$(git merge-base HEAD origin/main)"` to compare against its fork point.
+
+The comparison matches finding fingerprints and their counts. Moving a suppression down ten lines leaves its count unchanged. Adding a second one in that file produces one new finding. Copies are indexed across the selected scope, so a new file can match an unchanged file. Existing findings and resolved findings do not fail the comparison. See [this repository's workflow](.github/workflows/ci.yml) for a pull request check that needs no model credentials.
+
+| Severity | Rule | What the scanner looks for |
+| --- | --- | --- |
+| High | `merge-conflict` | Complete, unresolved conflict marker blocks |
+| Medium | `suppression` | Type-check bypasses and broad lint suppressions such as `@ts-ignore`, `eslint-disable` and `noqa` |
+| Medium | `duplicate-block` | 10 matching trimmed code lines, with at least 160 characters and five distinct lines |
+| Low | `large-file` | More than 500 nonblank lines |
+
+These are review leads. A copied example may be intentional. File activity counts touches in the last 100 non-merge commits and helps prioritize frequently edited code. It has no effect on severity.
+
+- **Exit codes** are `0` for a completed scan, `1` for an error and `2` for a finding at or above `--fail-on low|medium|high`. Without a threshold, findings are informational.
+- **Reports** support `--format text|json|html|sarif`. `--limit` affects text only. JSON includes commit IDs, skipped files, findings, resolved items, existing counts and activity.
+- **Coverage** uses a [source extension list](src/core/scan/signals.ts), skipping common vendor, generated and minified paths. Links, sparse entries, binaries and files over 512 KiB are skipped. A scan stops above 64 MiB of selected source per snapshot or 50,000 findings. Split large repos by repeating `--path` or run concurrent jobs on separate packages. Each job only detects copies inside its selected scope.
+
+## Review, inspect, apply
+
+```sh
+driftlock review complexity,quality --since origin/main --jobs 2 --max-turns 16 \
+  --format json > /tmp/driftlock-review.json
+cat /tmp/driftlock-review.json
+driftlock apply /tmp/driftlock-review.json complexity --max-risk low --no-pr
+```
+
+Review runs read-only planners in parallel, with a default of two and a maximum of eight. It supplies local findings and frequently changed files as leads. With `--since`, the AI workflow scopes both scan hints and proposed edits to changed files. An empty diff costs zero turns. For more than 250 changed paths or a path list over 24,000 characters, narrow the review with `--path`. Omit `--since` to allow related files, such as tests, within your selected directories.
+
+Each auditor returns a plan, a reason for no work, or a failure. Progress goes to stderr and the report goes to stdout. Failed reviews exit nonzero and retain successful results. Use a report file outside the checkout to keep the tree clean. A dirty-tree review is informational only.
+
+Inspect the plan first. Only apply reports you trust. Reports are editable JSON. `apply` requires a clean checkout at the same commit as a clean review. It checks the plan against the recorded scope, current exclusions, risk limit, schema and plan validators. If validation fails, it stops. It never asks the planner to substitute different work. One invocation applies one auditor's plan, which can contain up to three actions.
+
+## Run an autonomous audit
+
+```sh
+driftlock audit modularity,consistency --path packages/api --max-commits 1 --no-pr
+driftlock audit quality --rounds 2 --max-turns 24 --max-risk medium
+```
+
+Run write commands only in trusted repositories. Quality commands and Git hooks run on the host. Use a separate Git worktree for other agents editing the same project. Driftlock can identify unexpected paths or checkout changes, but cannot distinguish concurrent edits to the same approved file.
+
+1. Driftlock requires a clean working tree and creates a local `driftlock/*` branch. Branch creation failure stops the run.
+2. It runs the configured baseline commands before making edits. A red baseline stops execution by default.
+3. Planners propose small changes. Every action needs evidence, explicit files and one to five steps. Plans above the risk limit stop that auditor.
+4. Codex edits the working tree. Driftlock compares actual Git changes against the plan, validates the executor result and file snapshots, then runs the configured quality commands. Repairs repeat these checks.
+5. Each passing plan receives a local commit after a final quality check. Failed steps trigger a scoped rollback. Unexpected changes or branch movement stop automatic cleanup so you can inspect the checkout.
+6. On a clean finish Driftlock restores the original checkout and prints the branch and comparison command. `--pr` enables push and PR creation after a successful run. `--no-pr` overrides an existing project's PR setting.
+
+| Control | Default | Effect |
+| --- | --- | --- |
+| `--rounds` | 1 | Maximum auditor passes. An empty pass or a pass with failures ends the loop. |
+| `--max-commits` | No additional cap | Stops before another auditor once this many plans are committed |
+| `--max-turns` | 60 | Shared limit on Codex calls across the command, including validators and retries |
+| `--max-risk` | `medium` | Highest accepted plan risk, one of `low`, `medium` or `high` |
+| `--debug` | Off | Writes audit logs to a private temporary directory |
+
+The turn limit counts SDK calls. Token counts come from completed turns. Usage and duration per turn vary. Press `q` in the audit TUI to request a stop after the current auditor. Use `TUI_DISABLE=1` for plain logs.
+
+## Configure your project
+
+The defaults are in [config.default.json](config.default.json). Use `driftlock init` to copy the full template, or create a smaller `driftlock.config.json` with just the overrides. Commit the file before running a write command.
+
+```json
 {
+  "exclude": ["vendor", "packages/api/generated"],
+  "qualityGate": {
+    "build": { "run": "npm run typecheck" },
+    "lint": { "run": "npm run lint" },
+    "test": { "run": "npm test" },
+    "timeoutMs": 600000
+  },
   "auditors": {
-    "consistency": {
-      "enabled": false
-    },
-    "security": {
-      "path": "./.ai/auditors/security.md"
+    "consistency": { "enabled": false },
+    "documentation": { "enabled": true },
+    "contracts": {
+      "enabled": true,
+      "path": "./.ai/auditors/contracts.md",
+      "validators": ["plan"]
     }
   }
 }
 ```
 
-# Auditors
+- Objects merge recursively and arrays replace defaults. Paths are literal files or directories. Exclusions filter local scans, constrain prompts and block out-of-scope commits. They are not a filesystem sandbox for Codex or host commands.
+- Default auditors cover complexity, consistency, modularity, performance, quality, reliability and security. Dependency and documentation are opt-in. Customize [auditor prompts](assets/auditors), [validators](assets/validators) and [formatters](assets/formatters). The required `plan` validator runs first, followed by any additional auditor validators in order.
+- `model: "auto"` inherits Codex's model selection. Model and reasoning overrides can be set per auditor, validator or formatter. Existing explicit model selections take precedence.
+- Quality stages run build, lint and test in order. Configure these commands for your stack. Each enabled stage has a 20-minute timeout by default. `maxValidationRetries` limits passes attempted until the first success. `turnTimeoutMs` controls the separate Codex turn timeout.
+- `maxPlanRetries` controls plan revisions. `maxRegressionAttempts` and `maxThreadLifetimeAttempts` bound repairs and executor calls per step. Setting either to zero removes that individual cap. The overall CLI turn budget still applies.
+- `runBaselineQualityGate` defaults to true. `baselines.quality.enabled` opts into automatic baseline repairs for unrestricted audits. Scoped audits and saved plans never repair unrelated baseline failures.
+- **Upgrading** from an existing full config preserves its explicit PR, baseline repair and model settings. Check them before the first run. The new defaults keep changes local and baseline repairs off.
 
-Auditors are the core logic of Driftlock. Each auditor defines domain-specific rules that guide the AI in analyzing your codebase. They are sophisticated prompts used for discovery. When using an auditor, the orchestrator is essentially given a set of instructions allowing the AI to scan the project for issues related to one of the nine pillars described below.
+See the [config schema](assets/schemas/config.schema.json) and [plan schema](assets/schemas/plan.schema.json) for the full contracts.
 
-The default auditors live under `assets/auditors/` and can be overridden in your project by adding a `driftlock.config.json` file to the root of your project.
+## Development
 
-It is recommended that you override the auditors with your own so that they are taylored to your project for an optimal result, but it is optional an the current auditors will perform well as they are designed to be stack agnostic.
+Run `npm ci`, `npm run lint` and `npm test`. The tests use temporary Git repositories and simulated Codex streams. No model credits or GitHub credentials are needed.
 
-When overriding auditors, we recommend to pick a location in your codebase to host your prompts collections, related to this project or not, such as `.ai`. Ideally, you would create `.ai/auditors` to write your own set of auditors.
-
-You are also able to create any type of auditor you may imagine beyond the nine pillars described below that are provided by default.
-
-## Default Auditors
-
-Below are the nine default auditors included with the orchestrator:
-
-- **Complexity** — Focuses on reducing accidental complexity, cognitive load, duplication, and tangled logic. Aims to make the system expressive, elegant, and easy to reason about.  
-  File: `assets/auditors/complexity.md`
-
-- **Consistency** — Ensures global alignment across naming, structures, patterns, contracts, and conventions. Enforces a coherent, uniform style throughout the system.  
-  File: `assets/auditors/consistency.md`
-
-- **Dependency** — Audits dependency manifests and usage across the codebase. Ensures dependencies are minimal, consistent, safe, and free of drift.  
-  File: `assets/auditors/dependency.md`
-
-- **Documentation** — Reviews documentation for accuracy, completeness, and alignment with the codebase. Ensures READMEs, ADRs, and architecture docs reflect reality without drift.  
-  File: `assets/auditors/documentation.md`
-
-- **Modularity** — Evaluates module boundaries, dependency flow, and layering. Ensures the system remains well-structured, encapsulated, and maintainable.  
-  File: `assets/auditors/modularity.md`
-
-- **Performance** — Identifies structural performance risks such as N+1 queries, heavy hot paths, inefficient flows, and missing signals. Focuses on backend and service-level performance characteristics.  
-  File: `assets/auditors/performance.md`
-
-- **Quality** — Audits the test suite for correctness, determinism, completeness, and architectural alignment. Ensures high-risk scenarios are covered and regressions are detectable.  
-  File: `assets/auditors/quality.md`
-
-- **Reliability** — Evaluates system resilience, observability, failure detection, and recoverability. Covers readiness/liveness probes, timeouts, metrics, dashboards, and alerting.  
-  File: `assets/auditors/reliability.md`
-
-- **Security** — Focuses on tenant isolation, RBAC integrity, token and session handling, input validation, and secure transport. Prioritizes correctness of core security invariants.  
-  File: `assets/auditors/security.md`
-
-# Validators
-
-Validators are prompts that **evaluate plans** produced by auditors before any changes are executed.
-
-They ensure that a plan is:
-
-- structurally valid  
-- safe in scope and risk  
-- clear, concrete, and realistically executable  
-
-Validators do not change code themselves; they approve or reject plans.
-
-## Default Validator
-
-One validator is provided by default under `assets/validators/`:
-
-- **Plan**  
-  - File: `assets/validators/plan.md`  
-  - Responsibility: validate that a plan is structurally valid **and** appropriate, feasible, and safe per the canonical schema defined in `assets/formatters/plan.md` and `assets/schemas/plan.schema.json`.  
-  - Rejects plans that are not valid JSON, violate the schema shape, are overly broad or architectural rewrites, are vague/non-actionable, cross too many domains, or carry disproportionate risk.  
-
-The default `config.default.json` wires every auditor to both validators:
-
-- First `structure`, then `general`.
-
-## Validator Workflow
-
-The typical flow for a single auditor run is:
-
-1. **Auditor** generates a plan.  
-2. **Structure validator** checks JSON validity and schema conformance.  
-3. **General validator** checks scope, clarity, and risk (only if structure passed).  
-4. If both validators approve, the orchestrator may proceed to apply or execute the plan.
-
-This separation keeps syntax/shape concerns and semantic/risk concerns cleanly isolated.
-
-# Formatters
-
-The `assets/formatters` directory contains human-readable guidance for producing plan outputs. The authoritative shape is defined by the JSON schema in `assets/schemas/plan.schema.json`; the formatter doc is a companion guide to help LLMs emit compliant plans.
-
-Key points:
-
-- Plans must follow `assets/schemas/plan.schema.json` (required `steps`, max 3 items, no extra keys).
-- The guidance in `assets/formatters/plan.md` is descriptive, but schema/validators enforce the shape.
-
----
-
-## JSON Schemas (`assets/schemas/*.json`)
-
-`assets/schemas/plan.schema.json` provides a machine-readable JSON Schema (2020-12) equivalent of the rules in `assets/formatters/plan.md`.
-`assets/schemas/config.schema.json` defines the expected structure of the orchestrator configuration (e.g., `config.default.json` and `driftlock.config.json`).
-
-It enables:
-
-- automated validation in CI/CLI tools
-- editor integrations and plugins
-- future orchestrator or agent tooling to validate plans independently of LLMs
-
-When in doubt, the human-readable rules in `plan.md` are authoritative; `plan.schema.json` should stay in sync with it.
-
----
-
-## How Validators Use the Formatter
-
-- `assets/validators/structure.md`  
-  - Validates that a plan’s JSON structure matches `assets/formatters/plan.md` / `assets/schemas/plan.schema.json`.  
-  - Rejects any plan that is not valid JSON or violates structural rules.
-
-- `assets/validators/plan.md`  
-  - Performs both structural and general validation (schema conformance, feasibility, risk, scope, appropriateness).
-
----
-
-## Extending the Schema
-
-To evolve the plan format:
-
-1. Propose changes in `assets/formatters/plan.md` (new fields, enums, or constraints).  
-2. Update `assets/schemas/plan.schema.json` to match.  
-3. Update validators (`assets/validators/plan.md`) to recognize the new rules.  
-
-Changes should be additive and backwards-compatible when possible to avoid breaking existing tooling.
-
-# Schemas
-
-The `assets/schemas` directory contains **JSON Schemas** used for machine validation of configuration and plan data.
-
-These schemas complement the human-readable Markdown formatters by providing strong typing and tooling-friendly contracts.
-
-## Plan Schema
-
-- File: `assets/schemas/plan.schema.json`  
-- Purpose: enforce the canonical plan structure:  
-  - top-level `{ "plan": [...] }` object  
-  - required fields (`action`, `why`, `filesInvolved`, `category`, `steps`)  
-  - `risk` enum and optional fields as defined in the schema  
-  - maximum of 3 plan items and no extra keys  
-- Used by:
-  - `assets/validators/plan.md`  
-  - any CI/CLI/editor tooling that wants to validate plan JSON emitted by auditors  
-
-## Config Schema
-
-- File: `assets/schemas/config.schema.json`  
-- Purpose: define the expected structure of orchestrator configuration files such as `config.default.json` and `driftlock.config.json`.  
-- Validates:
-  - `auditors` map and each auditor’s `enabled`, `path`, `validators`, optional `model`  
-  - `validators` map (name → object with `path` and optional `model`)  
-  - `formatters` entries (`plan`, `executeStep`) with `path`, `schema`, optional `model`  
-  - top-level `exclude` array and top-level default `model`  
-- Editors and tooling can use this schema (via the `$schema` field in `config.default.json` or your own `driftlock.config.json`) to provide validation and autocomplete for configuration changes.
-
-### Quality gate stages
-
-The top-level `qualityGate` config defines the fail-fast stage commands:
-
-- `qualityGate.build` — `{ enabled, run }` build/typecheck stage.  
-- `qualityGate.lint` — `{ enabled, run }` lint stage.  
-- `qualityGate.test` — `{ enabled, run }` test stage.  
-
-Stages run in order: `build` → `lint` → `test`, and Driftlock stops at the first failure.
-
-### Baseline quality gate
-
-The top-level config also includes `runBaselineQualityGate` (default: `true`):
-
-- When `true`, Driftlock runs a full `build` → `lint` → `test` cycle once before any auditor executes, to establish baseline health.
-- When `false`, the orchestrator skips this baseline check and proceeds directly to auditor plans.
-
-### Pull request automation
-
-When Driftlock is running on a `driftlock/*` branch and has committed changes, it can open a GitHub PR when the run ends.
-
-- `pullRequest.enabled` — enable/disable automatic PR creation.
-- `pullRequest.formatter` — `{ path, schema, model }` used to generate a PR title/body summary of all committed plans (falls back to `gh pr create --fill` if summarization fails).
-
-Retry-related caps can also be tuned:
-
-- `maxRegressionAttempts` — maximum number of regression-fix attempts per step (0 means unbounded).  
-- `maxThreadLifetimeAttempts` — maximum number of Codex executor calls (apply + fix_regression) per step (0 means unbounded).  
-
-Defaults are conservative (`maxRegressionAttempts: 5`, `maxThreadLifetimeAttempts: 10`). For most projects you should keep caps enabled; setting them to `0` removes the guardrail and may cause long-running loops when underlying suites are persistently red.
-
-######
-Developed with ❤️ by @glemiere.
+Driftlock grew out of [Software and Thermodynamics](https://will.lemiere.io/articles/software-and-thermodynamics-a-change-of-paradigm-in-the-era-of-ai) by Will Le Miere.

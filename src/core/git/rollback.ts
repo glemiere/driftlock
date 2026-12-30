@@ -1,4 +1,8 @@
+import { promises as fs } from "node:fs";
 import { runCommand } from "../utils/run-commands";
+import { git } from "./git-cli";
+import { assertChangesInScope, assertCleanWorkingTree, type ChangeScope } from "./git-manager";
+import { inspectWorktreeFile } from "./worktree-file";
 
 export type AppliedPatch = {
   patch: string;
@@ -21,16 +25,28 @@ export async function rollbackPatches(
   }
 }
 
-export async function rollbackWorkingTree(cwd: string): Promise<void> {
-  const reset = await runCommand("git reset --hard", cwd);
-  if (!reset.ok) {
-    const reason = reset.stderr || reset.stdout || `exit code ${reset.code}`;
-    throw new Error(`Failed to reset working tree: ${reason}`);
+export async function rollbackWorkingTree(cwd: string, scope: ChangeScope = {}): Promise<void> {
+  const changes = await assertChangesInScope(cwd, scope);
+  const root = await fs.realpath(cwd);
+  const tracked: string[] = [];
+  const untracked: string[] = [];
+
+  // Validate the entire change set before undoing anything. Never recurse
+  // through a directory or use a wildcard to remove newly created files.
+  for (const [file, kind] of changes) {
+    const { absolute, stat } = await inspectWorktreeFile(root, file);
+    if (stat && !stat.isFile() && !stat.isSymbolicLink()) {
+      throw new Error(`Cannot automatically roll back non-file path: ${file}`);
+    }
+    if (kind === "untracked") untracked.push(absolute);
+    else tracked.push(file);
   }
 
-  const clean = await runCommand("git clean -fd", cwd);
-  if (!clean.ok) {
-    const reason = clean.stderr || clean.stdout || `exit code ${clean.code}`;
-    throw new Error(`Failed to clean working tree: ${reason}`);
+  if (tracked.length) {
+    await git(cwd, [
+      "--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", ...tracked,
+    ]);
   }
+  for (const file of untracked) await fs.unlink(file);
+  await assertCleanWorkingTree(cwd, scope.gitContext);
 }

@@ -18,73 +18,41 @@ jest.mock("../src/core/git/worktree", () => ({
 import { executeStepPhase } from "../src/core/step/step-runner";
 
 describe("executeStepPhase", () => {
-  it("accepts successful executor output without patch/files when git detects changes", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driftlock-step-runner-"));
-    const changedFile = "src/a.ts";
-    const filePath = path.join(tmpDir, changedFile);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, "export const a = 1;\n", "utf8");
-
+  let tmpDir: string;
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driftlock-step-runner-"));
     mockExecutePlanStep.mockResolvedValue({
-      result: { success: true, summary: "ok", mode: "apply" },
-      agentMessage: null,
-      thread: null,
+      result: { success: true, summary: "ok", mode: "apply" }, thread: null,
     });
     mockCaptureWorktreeSnapshot.mockResolvedValue({ files: new Map() });
-    mockDiffWorktreeSnapshots.mockReturnValue([changedFile]);
+    mockDiffWorktreeSnapshots.mockReturnValue(["src/a.ts"]);
+  });
+  afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-    const result = await executeStepPhase({
-      auditorName: "test",
-      stepText: "Do a thing",
-      mode: "apply",
-      model: "test-model",
-      workingDirectory: tmpDir,
-      additionalDirectories: [],
-      formatterPath: "formatter.md",
-      schemaPath: "schema.json",
-      coreContext: null,
-      excludePaths: [],
-      additionalContext: "",
-      tracker: { recordAttempt: () => true, isExhausted: () => false },
-      thread: null,
-    });
-
-    expect(result.kind).toBe("proceed");
-    if (result.kind !== "proceed") return;
-    expect(result.execution.filesTouched).toEqual([changedFile]);
-    expect(result.execution.filesWritten).toEqual([changedFile]);
+  const run = (excludePaths: string[], allowedPaths?: string[]) => executeStepPhase({
+    auditorName: "test", stepText: "Do a thing", mode: "apply", model: "test-model",
+    workingDirectory: tmpDir, formatterPath: "formatter.md", schemaPath: "schema.json",
+    excludePaths, allowedPaths, additionalContext: "",
+    tracker: { recordAttempt: () => true, isExhausted: () => false }, thread: null,
   });
 
-  it("aborts when git detects excluded-path modifications", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driftlock-step-runner-"));
-    const excludedDir = path.join(tmpDir, "excluded");
-    const changedFile = "excluded/file.ts";
-
-    mockExecutePlanStep.mockResolvedValue({
-      result: { success: true, summary: "ok", mode: "apply" },
-      agentMessage: null,
-      thread: null,
+  it("uses actual Git changes when the executor omits file metadata", async () => {
+    fs.mkdirSync(path.join(tmpDir, "src"));
+    fs.writeFileSync(path.join(tmpDir, "src/a.ts"), "export const a = 1;\n");
+    const result = await run([], ["src/a.ts"]);
+    expect(result).toMatchObject({
+      kind: "proceed", execution: { filesTouched: ["src/a.ts"], filesWritten: ["src/a.ts"] },
     });
-    mockCaptureWorktreeSnapshot.mockResolvedValue({ files: new Map() });
-    mockDiffWorktreeSnapshots.mockReturnValue([changedFile]);
+  });
 
-    const result = await executeStepPhase({
-      auditorName: "test",
-      stepText: "Do a thing",
-      mode: "apply",
-      model: "test-model",
-      workingDirectory: tmpDir,
-      additionalDirectories: [],
-      formatterPath: "formatter.md",
-      schemaPath: "schema.json",
-      coreContext: null,
-      excludePaths: [excludedDir],
-      additionalContext: "",
-      tracker: { recordAttempt: () => true, isExhausted: () => false },
-      thread: null,
-    });
+  it("refuses both excluded and unapproved edits", async () => {
+    expect((await run([path.join(tmpDir, "src")])).kind).toBe("abort");
+    expect((await run([], ["src/b.ts"])).kind).toBe("abort");
+  });
 
-    expect(result.kind).toBe("abort");
+  it("does not run an executor if the initial Git snapshot fails", async () => {
+    mockCaptureWorktreeSnapshot.mockResolvedValueOnce(null);
+    expect((await run([])).kind).toBe("abort");
+    expect(mockExecutePlanStep).not.toHaveBeenCalled();
   });
 });
-

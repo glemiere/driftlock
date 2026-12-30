@@ -7,7 +7,7 @@
   "properties": {
     "model": {
       "type": "string",
-      "description": "Global default model for Driftlock."
+      "description": "Global model. Use auto to inherit the model selected by Codex."
     },
     "reasoning": {
       "$ref": "#/$defs/reasoningEffort",
@@ -71,6 +71,12 @@
       "description": "Quality gate stage configuration (fail-fast order is build → lint → test).",
       "additionalProperties": false,
       "properties": {
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Timeout for each quality command, in milliseconds."
+        },
         "build": { "$ref": "#/$defs/qualityStageConfig" },
         "lint": { "$ref": "#/$defs/qualityStageConfig" },
         "test": { "$ref": "#/$defs/qualityStageConfig" },
@@ -104,7 +110,7 @@
     "maxValidationRetries": {
       "type": "integer",
       "minimum": 0,
-      "description": "Number of consecutive successful quality gate passes required per step (set to 2 for back-to-back green); on the first failure Driftlock enters regression immediately."
+      "description": "Maximum quality gate attempts before regression. The first successful pass ends the check."
     },
     "maxRegressionAttempts": {
       "type": "integer",
@@ -119,6 +125,7 @@
     "turnTimeoutMs": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 2147483647,
       "description": "Maximum time in milliseconds for a single Codex turn before aborting (0 disables the timeout)."
     },
     "pullRequest": {

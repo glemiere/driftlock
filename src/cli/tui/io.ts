@@ -1,7 +1,7 @@
 import { spinner as startSpinner } from "./spinners";
 import type { SpinnerHandle } from "./spinners";
 import { COLORS, MAX_BUFFER, RESET, tokenPattern } from "./constants";
-import { computeLayout, visibleRows, clampOffsets } from "./layout";
+import { computeLayout, clampOffsets } from "./layout";
 import { scheduleRender } from "./render";
 import { state } from "./state";
 import { wrapLine } from "./text";
@@ -92,7 +92,7 @@ function push(side: "left" | "right", message: string, colorKey?: keyof typeof C
       trimMirror();
       return;
     }
-    const lines = coloredMessage.split(/\r?\n/);
+    const lines = message.replace(ANSI_REGEX, "").split(/\r?\n/);
     state.leftMirror.push(...lines);
     trimMirror();
     lines.forEach((line) => console.log(line));
@@ -205,15 +205,9 @@ function createSpinnerHandle(
 
   const spin = startSpinner(name ?? "dots", {
     text: message,
-    stream: undefined, // render via TUI only
-    onFrame: (line) => replaceLine(colorize(line), { mirror: false }),
+    stream: null, // render via TUI only
+    onFrame: state.enabled ? (line) => replaceLine(colorize(line), { mirror: false }) : undefined,
   });
-
-  const stopAndLog = (emoji: string, override?: string, colorOverride?: keyof typeof COLORS) => {
-    spin.stop();
-    const line = `${emoji} ${resolveMessage(override)}`;
-    replaceLine(colorize(line, colorOverride), { mirror: true });
-  };
 
   return {
     stop: () => {

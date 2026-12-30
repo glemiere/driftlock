@@ -1,17 +1,12 @@
+import { runJsonTurn, startThread } from "../utils/codex-turn";
 import path from "path";
 import { readTextFile } from "../../utils/fs";
-import type { ThreadEvent } from "@openai/codex-sdk";
 import type { ReasoningEffort } from "../config-loader";
 import {
   combinePrompts,
   combineWithCoreContext,
-  createTurnTimeout,
-  dynamicImport,
-  extractAgentText,
   formatCodexError,
-  formatEvent,
   normalizeModelReasoningEffort,
-  parseJsonSafe,
 } from "../utils/codex-utils";
 
 type RunStreamed = typeof import("@openai/codex-sdk").Thread.prototype.runStreamed;
@@ -93,15 +88,7 @@ export async function buildPlan(
       throw new Error("Failed to start Codex plan thread.");
     }
 
-    const { latestAgentMessage, finalLogged } = await streamPlanEvents(
-      thread.runStreamed.bind(thread),
-      combinedPrompt,
-      planSchema,
-      auditorName,
-      turnTimeoutMs,
-      onEvent
-    );
-    const plan = finalizePlan(latestAgentMessage, finalLogged, auditorName, onEvent);
+    const plan = await runJsonTurn(thread, combinedPrompt, planSchema, auditorName, turnTimeoutMs, onEvent);
     return { plan, thread };
   } catch (error) {
     const message = formatCodexError(error);
@@ -137,76 +124,13 @@ async function startPlanThread(
   reasoning: ReasoningEffort | undefined,
   workingDirectory: string
 ) {
-  const { Codex } = await dynamicImport<typeof import("@openai/codex-sdk")>("@openai/codex-sdk");
-  const codex = new Codex();
-  return codex.startThread({
+  return await startThread({
     model,
     modelReasoningEffort: reasoning,
     workingDirectory,
     sandboxMode: "read-only",
     skipGitRepoCheck: true,
   });
-}
-
-async function streamPlanEvents(
-  runStreamed: RunStreamed,
-  prompt: string,
-  planSchema: unknown,
-  auditorName: string,
-  turnTimeoutMs?: number,
-  onEvent?: (formatted: string, colorKey?: string) => void
-): Promise<{ latestAgentMessage: string | null; finalLogged: boolean }> {
-  const timeout = createTurnTimeout(turnTimeoutMs);
-  try {
-    const { events } = await runStreamed(prompt, {
-      outputSchema: planSchema,
-      ...(timeout.signal ? { signal: timeout.signal } : {}),
-    });
-    let latestAgentMessage: string | null = null;
-    let finalLogged = false;
-
-    for await (const event of events as AsyncGenerator<ThreadEvent>) {
-      const formatted = formatEvent(auditorName, event);
-      if (formatted && onEvent) {
-        onEvent(formatted);
-      }
-
-      const text = extractAgentText(event);
-      if (text) {
-        latestAgentMessage = text;
-        if (event.type === "item.completed" && event.item.type === "agent_message") {
-          finalLogged = true;
-        }
-        const parsed = parseJsonSafe(text);
-        if (parsed !== undefined) {
-          return { latestAgentMessage: text, finalLogged };
-        }
-      }
-    }
-
-    return { latestAgentMessage, finalLogged };
-  } catch (error) {
-    if (timeout.didTimeout() && timeout.timeoutMs) {
-      throw new Error(`Codex turn timed out after ${timeout.timeoutMs}ms.`);
-    }
-    throw error;
-  } finally {
-    timeout.clear();
-  }
-}
-
-function finalizePlan(
-  latestAgentMessage: string | null,
-  finalLogged: boolean,
-  auditorName: string,
-  onEvent?: (formatted: string, colorKey?: string) => void
-): unknown {
-  if (latestAgentMessage && !finalLogged) {
-    onEvent?.(`[${auditorName}] FINAL RESPONSE:\n${latestAgentMessage}`, "success");
-  }
-
-  const parsed = parseJsonSafe(latestAgentMessage);
-  return parsed ?? latestAgentMessage;
 }
 
 function buildRevisionContext(revision?: PlanRevisionContext): string | null {

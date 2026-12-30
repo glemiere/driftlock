@@ -1,93 +1,166 @@
-import { runCommand } from "../utils/run-commands";
-import { tui } from "../../cli/tui";
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { tui } from "../../cli/tui";
+import { git, runGitTool } from "./git-cli";
+import { readWorktreeChanges, type WorktreeChanges } from "./worktree";
 
 export type GitContext = {
   originalBranch?: string;
+  originalHead?: string;
   branch?: string;
   didCreateBranch?: boolean;
+  expectedHead?: string;
+};
+
+export type ChangeScope = {
+  allowedPaths?: readonly string[];
+  excludePaths?: readonly string[];
+  gitContext?: GitContext;
+  seenTrees?: Set<string>;
 };
 
 function makeBranchName(): string {
-  const now = new Date();
-  const pad = (n: number) => n.toString().padStart(2, "0");
-  return `driftlock/${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
-    now.getHours()
-  )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const now = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+  return `driftlock/${now}-${randomUUID().slice(0, 8)}`;
 }
 
-async function getCurrentBranch(cwd: string): Promise<string | null> {
-  const result = await runCommand("git rev-parse --abbrev-ref HEAD", cwd);
-  return result.ok ? result.stdout.trim() : null;
+async function currentBranch(cwd: string): Promise<string | undefined> {
+  return (await git(cwd, ["branch", "--show-current"])).trim() || undefined;
+}
+
+async function currentHead(cwd: string): Promise<string> {
+  return (await git(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
+}
+
+async function assertExpectedCheckout(cwd: string, ctx?: GitContext): Promise<void> {
+  if (!ctx?.branch) return;
+  if (await currentBranch(cwd) !== ctx.branch) {
+    throw new Error(`Checkout changed during audit. Expected branch ${ctx.branch}.`);
+  }
+  if (ctx.expectedHead && await currentHead(cwd) !== ctx.expectedHead) {
+    throw new Error(`HEAD changed during audit. Expected ${ctx.expectedHead} on ${ctx.branch}.`);
+  }
 }
 
 export async function ensureDriftlockBranch(cwd: string): Promise<GitContext> {
-  const ctx: GitContext = {};
-  const current = await getCurrentBranch(cwd);
-  if (current) {
-    ctx.originalBranch = current;
-  } else {
-    tui.logLeft("Git not available; skipping branch management.", "warn");
-    return ctx;
-  }
-
-  const newBranch = makeBranchName();
-  const checkout = await runCommand(`git checkout -b ${newBranch}`, cwd);
-  if (!checkout.ok) {
-    tui.logLeft(`Failed to create branch ${newBranch}; continuing on ${current}.`, "warn");
-    return ctx;
-  }
-
-  ctx.branch = newBranch;
-  ctx.didCreateBranch = true;
-  tui.logLeft(`Switched to driftlock branch: ${newBranch}`, "success");
+  const originalBranch = await currentBranch(cwd);
+  const originalHead = await currentHead(cwd);
+  const branch = makeBranchName();
+  await git(cwd, ["switch", "--no-overwrite-ignore", "--create", branch, originalHead]);
+  const ctx = { originalBranch, originalHead, branch, didCreateBranch: true, expectedHead: originalHead };
+  await assertExpectedCheckout(cwd, ctx);
+  tui.logLeft(`Switched to driftlock branch: ${branch}`, "success");
   return ctx;
 }
 
-export async function assertCleanWorkingTree(cwd: string): Promise<void> {
-  const status = await runCommand("git status --porcelain", cwd);
-  if (!status.ok) {
-    const reason = status.stderr || status.stdout || `exit code ${status.code}`;
-    throw new Error(`Could not check git status: ${reason}`);
+export async function assertCleanWorkingTree(cwd: string, ctx?: GitContext): Promise<void> {
+  await assertExpectedCheckout(cwd, ctx);
+  const dirty = [...(await readWorktreeChanges(cwd)).keys()];
+  if (dirty.length) {
+    throw new Error(
+      "Working tree is not clean. Commit/stash your changes (and ignore generated files) before running Driftlock.\n\n" +
+      dirty.slice(0, 20).join("\n")
+    );
   }
-
-  const dirty = status.stdout.trim();
-  if (!dirty) return;
-
-  const preview = dirty.split(/\r?\n/).slice(0, 20).join("\n");
-  throw new Error(
-    `Working tree is not clean. Commit/stash your changes (and ignore generated files) before running Driftlock.\n\n${preview}`
-  );
 }
 
 export async function restoreBranch(ctx: GitContext, cwd: string): Promise<void> {
-  if (ctx.didCreateBranch && ctx.originalBranch) {
-    await runCommand(`git checkout ${ctx.originalBranch}`, cwd);
-    tui.logLeft(`Restored branch: ${ctx.originalBranch}`, "success");
+  if (!ctx.didCreateBranch) return;
+  await assertCleanWorkingTree(cwd, ctx);
+  if (ctx.originalBranch) {
+    await git(cwd, ["switch", "--no-overwrite-ignore", "--no-guess", "--", ctx.originalBranch]);
+    if (await currentBranch(cwd) !== ctx.originalBranch) {
+      throw new Error(`Could not restore original branch ${ctx.originalBranch}.`);
+    }
+  } else if (ctx.originalHead) {
+    await git(cwd, ["switch", "--no-overwrite-ignore", "--detach", ctx.originalHead]);
+    if (await currentBranch(cwd) || await currentHead(cwd) !== ctx.originalHead) {
+      throw new Error(`Could not restore detached HEAD ${ctx.originalHead}.`);
+    }
+  } else {
+    throw new Error("Missing original checkout. Cannot restore branch.");
   }
+  tui.logLeft(`Restored checkout: ${ctx.originalBranch ?? ctx.originalHead}`, "success");
+}
+
+export function assertPathsInScope(cwd: string, files: string[], scope: ChangeScope): void {
+  const allowed = scope.allowedPaths && new Set(scope.allowedPaths.map(file => path.resolve(cwd, file)));
+  const excluded = (scope.excludePaths ?? []).map(file => path.resolve(cwd, file));
+  const unexpected = files.filter(file => {
+    const absolute = path.resolve(cwd, file);
+    if (allowed && !allowed.has(absolute)) return true;
+    return excluded.some(dir => absolute === dir || absolute.startsWith(dir + path.sep));
+  });
+  if (unexpected.length) {
+    throw new Error(`Changes outside the approved plan or in excluded paths: ${unexpected.join(", ")}`);
+  }
+}
+
+/** Check actual staged, unstaged and new files against the approved plan. */
+export async function assertChangesInScope(cwd: string, scope: ChangeScope = {}): Promise<WorktreeChanges> {
+  await assertExpectedCheckout(cwd, scope.gitContext);
+  const changes = await readWorktreeChanges(cwd);
+  assertPathsInScope(cwd, [...changes.keys()], scope);
+  return changes;
+}
+
+/** A repeated tree is left staged for scoped rollback. Git errors throw. */
+export async function commitPlanChanges(
+  message: string,
+  cwd: string,
+  scope: ChangeScope = {}
+): Promise<boolean | "repeated"> {
+  const changes = await assertChangesInScope(cwd, scope);
+  if (!changes.size) return false;
+  // A staged deletion no longer has an index entry for git add to match.
+  const files = [...changes].filter(([, kind]) => kind !== "staged-deletion").map(([file]) => file);
+  if (files.length) await git(cwd, ["--literal-pathspecs", "add", "-A", "--", ...files]);
+  await assertChangesInScope(cwd, scope);
+  const staged = await git(cwd, ["diff", "--cached", "--name-only", "-z", "HEAD", "--"]);
+  if (!staged) {
+    await assertCleanWorkingTree(cwd);
+    return false;
+  }
+
+  // Different auditors can propose opposite changes in different words.
+  // Compare the actual staged snapshot against every previous checkpoint.
+  if (scope.seenTrees) {
+    scope.seenTrees.add((await git(cwd, ["rev-parse", "HEAD^{tree}"])).trim());
+    const candidate = (await git(cwd, ["write-tree"])).trim();
+    if (scope.seenTrees.has(candidate)) return "repeated";
+  }
+  await git(cwd, ["commit", "-m", message]);
+  // Commit hooks can modify the index. Recheck the actual commit before
+  // accepting it as a new checkpoint or allowing a push.
+  const committed = await git(cwd, ["diff", "--no-renames", "--name-only", "-z", "HEAD^", "HEAD", "--"]);
+  assertPathsInScope(cwd, committed.split("\0").filter(Boolean), scope);
+  const ctx = scope.gitContext;
+  if (ctx?.branch) {
+    if (ctx.expectedHead && (await git(cwd, ["rev-parse", "HEAD^"])).trim() !== ctx.expectedHead) {
+      throw new Error("Unexpected parent for the Driftlock commit. Inspect the branch before continuing.");
+    }
+    ctx.expectedHead = await currentHead(cwd);
+  }
+  await assertCleanWorkingTree(cwd, ctx);
+  return true;
 }
 
 export async function pushBranch(ctx: GitContext, cwd: string): Promise<boolean> {
   if (!ctx.branch) return false;
-  const push = await runCommand(`git push -u origin ${ctx.branch}`, cwd);
-  if (!push.ok) {
-    tui.logLeft(`Failed to push branch ${ctx.branch}: ${push.stderr || push.stdout}`, "warn");
+  try {
+    if (ctx.expectedHead) {
+      const tip = await git(cwd, ["rev-parse", "--verify", `refs/heads/${ctx.branch}`]);
+      if (tip.trim() !== ctx.expectedHead) throw new Error("The audit branch changed before push.");
+    }
+    await git(cwd, ["push", "-u", "origin", ctx.branch]);
+    tui.logLeft(`Pushed branch ${ctx.branch} to origin.`, "success");
+    return true;
+  } catch (error) {
+    tui.logLeft(`Failed to push branch ${ctx.branch}: ${error}`, "warn");
     return false;
   }
-  tui.logLeft(`Pushed branch ${ctx.branch} to origin.`, "success");
-  return true;
-}
-
-export async function commitPlanChanges(message: string, cwd: string): Promise<boolean> {
-  const addResult = await runCommand("git add -A", cwd);
-  if (!addResult.ok) {
-    return false;
-  }
-
-  const commitResult = await runCommand(`git commit -m ${quoteShell(message)}`, cwd);
-  return commitResult.ok;
 }
 
 type OpenPullRequestOptions = {
@@ -102,120 +175,46 @@ export async function openPullRequest(
   options: OpenPullRequestOptions = {}
 ): Promise<void> {
   if (!ctx.branch) return;
-
   const base = options.baseBranch ?? ctx.originalBranch;
-  const existingUrl = await tryGetExistingPullRequestUrl(ctx.branch, base, cwd);
-  if (existingUrl) {
-    tui.logLeft(`PR already exists for branch ${ctx.branch}: ${existingUrl}`, "success");
-    return;
+  const refs = ["--head", ctx.branch, ...(base ? ["--base", base] : [])];
+
+  async function findExisting(): Promise<boolean> {
+    try {
+      const url = (await runGitTool("gh", cwd, [
+        "pr", "list", ...refs, "--state", "open", "--json", "url", "--jq", ".[0].url // empty",
+      ])).trim();
+      if (!url || url === "null") return false;
+      tui.logLeft(`PR already exists for branch ${ctx.branch}: ${url}`, "success");
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  const hasCustomTitleAndBody =
-    typeof options.title === "string" &&
-    options.title.trim().length > 0 &&
-    typeof options.body === "string" &&
-    options.body.trim().length > 0;
+  async function create(args: string[]): Promise<void> {
+    const url = (await runGitTool("gh", cwd, ["pr", "create", ...refs, ...args])).trim();
+    tui.logLeft(`Opened PR for branch ${ctx.branch}${url ? `: ${url}` : "."}`, "success");
+  }
 
-  if (hasCustomTitleAndBody && process.platform !== "win32") {
+  if (await findExisting()) return;
+  if (options.title?.trim() && options.body?.trim()) {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "driftlock-pr-"));
-    const bodyPath = path.join(tmpDir, "body.md");
     try {
-      try {
-        await fs.writeFile(bodyPath, options.body as string, "utf8");
-
-        const cmd = [
-          "gh pr create",
-          `--head ${quotePosix(ctx.branch)}`,
-          base ? `--base ${quotePosix(base)}` : "",
-          `--title ${quotePosix(options.title as string)}`,
-          `--body-file ${quotePosix(bodyPath)}`,
-        ]
-          .filter(Boolean)
-          .join(" ");
-
-        const pr = await runCommand(cmd, cwd);
-        if (pr.ok) {
-          const url = pr.stdout.trim();
-          tui.logLeft(
-            `Opened PR for branch ${ctx.branch}${url ? `: ${url}` : "."}`,
-            "success"
-          );
-          return;
-        }
-
-        tui.logLeft(
-          `Could not open PR automatically with custom title/body (exit ${pr.code}): ${
-            pr.stderr || pr.stdout || "unknown error"
-          }`,
-          "warn"
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        tui.logLeft(
-          `Could not build/open PR with custom title/body (${message}); falling back to --fill.`,
-          "warn"
-        );
-      }
+      const bodyPath = path.join(tmpDir, "body.md");
+      await fs.writeFile(bodyPath, options.body, "utf8");
+      await create(["--title", options.title, "--body-file", bodyPath]);
+      return;
+    } catch (error) {
+      tui.logLeft(`Could not create PR with a custom summary (${error}). Retrying with --fill.`, "warn");
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   }
 
-  const cmd = [
-    "gh pr create --fill",
-    `--head ${ctx.branch}`,
-    base ? `--base ${base}` : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
-  const pr = await runCommand(cmd, cwd);
-  if (pr.ok) {
-    const url = pr.stdout.trim();
-    tui.logLeft(`Opened PR for branch ${ctx.branch}${url ? `: ${url}` : "."}`, "success");
-    return;
+  try {
+    await create(["--fill"]);
+  } catch (error) {
+    if (await findExisting()) return;
+    throw new Error(`Could not open PR automatically: ${error}`);
   }
-
-  const fallbackExistingUrl = await tryGetExistingPullRequestUrl(ctx.branch, base, cwd);
-  if (fallbackExistingUrl) {
-    tui.logLeft(`PR already exists for branch ${ctx.branch}: ${fallbackExistingUrl}`, "success");
-    return;
-  }
-
-  tui.logLeft(
-    `Could not open PR automatically (exit ${pr.code}). stderr: ${pr.stderr || "<empty>"}`,
-    "warn"
-  );
-}
-
-function quotePosix(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-async function tryGetExistingPullRequestUrl(
-  branch: string,
-  baseBranch: string | undefined,
-  cwd: string
-): Promise<string | null> {
-  const cmd = [
-    "gh pr list",
-    `--head ${quoteShell(branch)}`,
-    baseBranch ? `--base ${quoteShell(baseBranch)}` : "",
-    "--state open",
-    "--json url",
-    `--jq ${quoteShell(".[0].url // empty")}`,
-  ].join(" ");
-
-  const view = await runCommand(cmd, cwd);
-  if (!view.ok) return null;
-  const url = view.stdout.trim();
-  if (!url || url === "null") return null;
-  return url;
-}
-
-function quoteShell(value: string): string {
-  if (process.platform === "win32") {
-    return `"${value.replace(/"/g, '\\"')}"`;
-  }
-  return quotePosix(value);
 }

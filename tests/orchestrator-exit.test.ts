@@ -1,210 +1,111 @@
-import path from "node:path";
-import { describe, expect, it, jest } from "@jest/globals";
-import type { DriftlockConfig } from "../src/core/config-loader";
+import { jest } from "@jest/globals";
+import { tui } from "../src/cli/tui";
+import { loadConfig, type DriftlockConfig } from "../src/core/config-loader";
+import { runAuditLoop } from "../src/core/orchestrator";
+import { buildPlan } from "../src/core/plan/build-plan";
+import { validatePlan } from "../src/core/plan/validate-plan";
+import { commitPlanChanges } from "../src/core/git/git-manager";
+import { executePlanItem } from "../src/core/step/pipeline";
 
 jest.mock("../src/cli/tui", () => ({
-  tui: {
-    isExitRequested: jest.fn(),
-    getExitReason: jest.fn(),
-    logLeft: jest.fn(() => ({
-      withSpinner: () => ({
-        stop: jest.fn(),
-        success: jest.fn(),
-        failure: jest.fn(),
-      }),
-    })),
-    logRight: jest.fn(),
-    updateLeft: jest.fn(),
-  },
+  tui: { isExitRequested: jest.fn(), logLeft: jest.fn(), logRight: jest.fn() },
 }));
-
-jest.mock("../src/core/plan/build-plan", () => ({
-  buildPlan: jest.fn(),
-}));
-
-jest.mock("../src/core/plan/validate-plan", () => ({
-  validatePlan: jest.fn(),
-}));
-
+jest.mock("../src/core/plan/build-plan", () => ({ buildPlan: jest.fn() }));
+jest.mock("../src/core/plan/validate-plan", () => ({ validatePlan: jest.fn() }));
+jest.mock("../src/core/step/pipeline", () => ({ executePlanItem: jest.fn() }));
 jest.mock("../src/core/git/git-manager", () => ({
   commitPlanChanges: jest.fn(),
-  pushBranch: jest.fn(),
+  assertCleanWorkingTree: jest.fn(),
 }));
 
-describe("runAuditLoop exit behavior", () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-  });
+const plan = {
+  name: "Remove unused alias", noop: false, reason: "Unused",
+  plan: [{ action: "Remove alias", why: "No callers", category: "complexity", risk: "LOW",
+    filesInvolved: ["a.ts"], supportiveEvidence: ["a.ts:1"], steps: ["Remove alias in a.ts"] }],
+};
+let config: DriftlockConfig;
 
-  it("records the last committed plan before honoring a queued exit request", async () => {
-    const { tui } = await import("../src/cli/tui");
-    const { buildPlan } = await import("../src/core/plan/build-plan");
-    const { validatePlan } = await import("../src/core/plan/validate-plan");
-    const { commitPlanChanges, pushBranch } = await import("../src/core/git/git-manager");
-    const { runAuditLoop } = await import("../src/core/orchestrator");
+beforeEach(async () => {
+  config = await loadConfig();
+  config.runBaselineQualityGate = false;
+  for (const key of ["build", "lint", "test"] as const) config.qualityGate[key].enabled = false;
+  jest.mocked(tui.isExitRequested).mockReturnValue(false);
+  jest.mocked(buildPlan).mockResolvedValue({ plan, thread: null });
+  jest.mocked(validatePlan).mockResolvedValue({ valid: true });
+  jest.mocked(executePlanItem).mockResolvedValue(true);
+  jest.mocked(commitPlanChanges).mockResolvedValue(true);
+});
 
-    (tui.isExitRequested as jest.Mock)
-      .mockImplementationOnce(() => false)
-      .mockImplementationOnce(() => true);
+it("records a committed plan before honoring a queued exit", async () => {
+  jest.mocked(tui.isExitRequested).mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const result = await runAuditLoop(["complexity"], config);
+  expect(result.exitReason).toBe("user_exit");
+  expect(result.committedPlans).toHaveLength(1);
+  expect(commitPlanChanges).toHaveBeenCalledWith(expect.any(String), process.cwd(),
+    expect.objectContaining({ allowedPaths: ["a.ts"], excludePaths: [] }));
+});
 
-    (buildPlan as jest.Mock).mockResolvedValue({
-      plan: {
-        name: "complexity: synthetic plan",
-        plan: [{ action: "noop-but-committed", steps: [] }],
-      },
-      thread: null,
-    });
+it("revises rejected plans, then runs extra validators in order", async () => {
+  config.validators.custom = config.validators.plan;
+  config.auditors.complexity.validators.push("custom");
+  jest.mocked(validatePlan).mockResolvedValueOnce({ valid: false, reason: "too vague" });
+  const result = await runAuditLoop(["complexity"], config);
+  expect(buildPlan).toHaveBeenCalledTimes(2);
+  expect(jest.mocked(buildPlan).mock.calls[1][0].revision?.rejectionReason).toContain("too vague");
+  expect(jest.mocked(validatePlan).mock.calls.map(([args]) => args.validatorName)).toEqual(["plan", "plan", "custom"]);
+  expect(result.committedPlans).toHaveLength(1);
+});
 
-    (validatePlan as jest.Mock).mockResolvedValue({ valid: true });
-    (commitPlanChanges as jest.Mock).mockResolvedValue(true);
-    (pushBranch as jest.Mock).mockResolvedValue(true);
+it("never regenerates a rejected saved plan", async () => {
+  jest.mocked(validatePlan).mockResolvedValueOnce({ valid: false, reason: "no" });
+  const result = await runAuditLoop(["complexity"], config, undefined, { reviewedPlan: plan });
+  expect(result.exitReason).toBe("failed");
+  expect(buildPlan).not.toHaveBeenCalled();
+  expect(executePlanItem).not.toHaveBeenCalled();
+});
 
-    const cwd = process.cwd();
-    const asset = (...segments: string[]) => path.resolve(cwd, ...segments);
+it("stops on one empty pass even when many rounds are permitted", async () => {
+  jest.mocked(commitPlanChanges).mockResolvedValue(false);
+  const result = await runAuditLoop(["complexity", "quality"], config, undefined, { rounds: 30 });
+  expect(result.exitReason).toBe("no_more_plans");
+  expect(buildPlan).toHaveBeenCalledTimes(2);
+});
 
-    const config: DriftlockConfig = {
-      auditors: {
-        complexity: {
-          enabled: true,
-          path: asset("assets", "auditors", "complexity.md"),
-          validators: ["plan"],
-        },
-      },
-      validators: {
-        plan: { path: asset("assets", "validators", "plan.md") },
-        "execute-step": { path: asset("assets", "validators", "execute-step.md") },
-        step: { path: asset("assets", "validators", "step.md") },
-      },
-      formatters: {
-        plan: {
-          path: asset("assets", "formatters", "plan.md"),
-          schema: asset("assets", "schemas", "plan.schema.json"),
-        },
-        executeStep: {
-          path: asset("assets", "formatters", "execute-step.md"),
-          schema: asset("assets", "schemas", "execute-step.schema.json"),
-        },
-        testFailureSummary: {
-          path: asset("assets", "sanitazors", "quality-tests.md"),
-          schema: asset("assets", "schemas", "test-failure-summary.schema.json"),
-        },
-      },
-      qualityGate: {
-        build: { enabled: false, run: "true" },
-        lint: { enabled: false, run: "true" },
-        test: { enabled: false, run: "true" },
-        lintAutoFix: null,
-      },
-      runBaselineQualityGate: false,
-      finalQualityGateRegression: false,
-      maxPlanRetries: 1,
-      maxValidationRetries: 1,
-      maxRegressionAttempts: 1,
-      maxThreadLifetimeAttempts: 1,
-      pullRequest: {
-        enabled: false,
-        gitHostSaas: "github",
-        formatter: {
-          path: asset("assets", "formatters", "pull-request.md"),
-          schema: asset("assets", "schemas", "pull-request.schema.json"),
-        },
-      },
-      exclude: [],
-      model: "gpt-5.1-codex-mini",
-      reasoning: "low",
-    };
+it("bounds commits and repeated failures", async () => {
+  const result = await runAuditLoop(["complexity", "quality"], config, undefined, { rounds: 10, maxCommits: 1 });
+  expect(result.exitReason).toBe("commit_limit");
+  jest.mocked(buildPlan).mockRejectedValue(new Error("unavailable"));
+  const failure = await runAuditLoop(["complexity"], config, undefined, { rounds: 10 });
+  expect(failure.failures).toEqual(["complexity"]);
+  expect(buildPlan).toHaveBeenCalledTimes(2);
+});
 
-    const result = await runAuditLoop(["complexity"], config, { branch: "driftlock/test" });
-    expect(result.exitReason).toBe("user_exit");
-    expect(result.committedPlans).toHaveLength(1);
-  });
+it("rejects out of scope plans, excessive risk and contradictory no-ops before editing", async () => {
+  config.maxPlanRetries = 0;
+  for (const reviewedPlan of [{ ...plan, noop: true }, {
+    ...plan, plan: [{ ...plan.plan[0], risk: "HIGH" }],
+  }]) {
+    const result = await runAuditLoop(["quality"], config, undefined, { reviewedPlan });
+    expect(result.failures).toEqual(["quality"]);
+  }
+  await runAuditLoop(["quality"], config, undefined, { focus: { paths: ["src"] } });
+  expect(executePlanItem).not.toHaveBeenCalled();
+});
 
-  it("regenerates a plan after rejection before moving on", async () => {
-    const { tui } = await import("../src/cli/tui");
-    const { buildPlan } = await import("../src/core/plan/build-plan");
-    const { validatePlan } = await import("../src/core/plan/validate-plan");
-    const { commitPlanChanges, pushBranch } = await import("../src/core/git/git-manager");
-    const { runAuditLoop } = await import("../src/core/orchestrator");
-
-    (tui.isExitRequested as jest.Mock)
-      .mockImplementationOnce(() => false)
-      .mockImplementationOnce(() => true);
-
-    (buildPlan as jest.Mock).mockResolvedValue({
-      plan: {
-        name: "retry plan",
-        plan: [{ action: "noop-but-committed", steps: [] }],
-      },
-      thread: null,
-    });
-
-    (validatePlan as jest.Mock)
-      .mockResolvedValueOnce({ valid: false, reason: "plan too vague" })
-      .mockResolvedValueOnce({ valid: true });
-
-    (commitPlanChanges as jest.Mock).mockResolvedValue(true);
-    (pushBranch as jest.Mock).mockResolvedValue(true);
-
-    const cwd = process.cwd();
-    const asset = (...segments: string[]) => path.resolve(cwd, ...segments);
-
-    const config: DriftlockConfig = {
-      auditors: {
-        complexity: {
-          enabled: true,
-          path: asset("assets", "auditors", "complexity.md"),
-          validators: ["plan"],
-        },
-      },
-      validators: {
-        plan: { path: asset("assets", "validators", "plan.md") },
-        "execute-step": { path: asset("assets", "validators", "execute-step.md") },
-        step: { path: asset("assets", "validators", "step.md") },
-      },
-      formatters: {
-        plan: {
-          path: asset("assets", "formatters", "plan.md"),
-          schema: asset("assets", "schemas", "plan.schema.json"),
-        },
-        executeStep: {
-          path: asset("assets", "formatters", "execute-step.md"),
-          schema: asset("assets", "schemas", "execute-step.schema.json"),
-        },
-        testFailureSummary: {
-          path: asset("assets", "sanitazors", "quality-tests.md"),
-          schema: asset("assets", "schemas", "test-failure-summary.schema.json"),
-        },
-      },
-      qualityGate: {
-        build: { enabled: false, run: "true" },
-        lint: { enabled: false, run: "true" },
-        test: { enabled: false, run: "true" },
-        lintAutoFix: null,
-      },
-      runBaselineQualityGate: false,
-      finalQualityGateRegression: false,
-      maxPlanRetries: 1,
-      maxValidationRetries: 1,
-      maxRegressionAttempts: 1,
-      maxThreadLifetimeAttempts: 1,
-      pullRequest: {
-        enabled: false,
-        gitHostSaas: "github",
-        formatter: {
-          path: asset("assets", "formatters", "pull-request.md"),
-          schema: asset("assets", "schemas", "pull-request.schema.json"),
-        },
-      },
-      exclude: [],
-      model: "gpt-5.1-codex-mini",
-      reasoning: "low",
-    };
-
-    const result = await runAuditLoop(["complexity"], config, { branch: "driftlock/test" });
-
-    expect(buildPlan).toHaveBeenCalledTimes(2);
-    expect(validatePlan).toHaveBeenCalledTimes(2);
-    expect(commitPlanChanges).toHaveBeenCalledTimes(1);
-    expect(result.committedPlans).toHaveLength(1);
-  });
+it("keeps productive auditors running after a terminal rejection without retrying the failed auditor", async () => {
+  config.maxPlanRetries = 0;
+  const rejected = { ...plan, plan: [{ ...plan.plan[0], action: "Different issue" }] };
+  jest.mocked(buildPlan).mockResolvedValueOnce({ plan: rejected, thread: null });
+  jest.mocked(validatePlan).mockResolvedValueOnce({ valid: false, reason: "missing evidence" });
+  const result = await runAuditLoop(["quality", "complexity"], config, undefined, { persist: true });
+  expect(result.exitReason).toBe("failed");
+  expect(result.committedPlans).toHaveLength(1);
+  expect(result.failures).toEqual(["quality"]);
+  expect(result.rejections).toBe(1);
+  expect(result.notes.get("quality")).toContain("missing evidence");
+  expect(jest.mocked(buildPlan).mock.calls.map(([call]) => call.auditorName)).toEqual([
+    "quality", "complexity", "complexity",
+  ]);
+  expect(jest.mocked(buildPlan).mock.calls[1][0].planFormatter).toContain("missing evidence");
+  expect(executePlanItem).toHaveBeenCalledTimes(1);
 });

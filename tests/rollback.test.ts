@@ -1,6 +1,5 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { rollbackPatches } from "../src/core/git/rollback";
-import { commitPlanChanges } from "../src/core/git/git-manager";
 import * as runCommands from "../src/core/utils/run-commands";
 
 jest.mock("../src/core/utils/run-commands");
@@ -41,24 +40,5 @@ describe("rollback", () => {
     await expect(
       rollbackPatches([{ patch: "bad" }], "/repo")
     ).rejects.toThrow(/rollback patch/i);
-  });
-
-  it("commits changes when add and commit succeed", async () => {
-    mockedRunCommand
-      .mockResolvedValueOnce({ ok: true, stdout: "", stderr: "", code: 0 }) // git add
-      .mockResolvedValueOnce({ ok: true, stdout: "", stderr: "", code: 0 }); // git commit
-
-    const success = await commitPlanChanges("msg", "/repo");
-    expect(success).toBe(true);
-    expect(mockedRunCommand).toHaveBeenNthCalledWith(1, "git add -A", "/repo");
-    const expectedCommit =
-      process.platform === "win32" ? 'git commit -m "msg"' : "git commit -m 'msg'";
-    expect(mockedRunCommand).toHaveBeenNthCalledWith(2, expectedCommit, "/repo");
-  });
-
-  it("returns false when add fails", async () => {
-    mockedRunCommand.mockResolvedValueOnce({ ok: false, stdout: "", stderr: "", code: 1 });
-    const success = await commitPlanChanges("msg", "/repo");
-    expect(success).toBe(false);
   });
 });

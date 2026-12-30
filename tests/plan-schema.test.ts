@@ -52,17 +52,18 @@ describe("plan schema", () => {
     );
   });
 
-  it("allows empty filesInvolved array (per schema)", () => {
-    const valid = {
-      ...basePlan,
-      plan: [
-        {
-          ...basePlan.plan[0],
-          filesInvolved: [],
-        },
-      ],
-    };
+  it.each(["filesInvolved", "supportiveEvidence"])("requires non-empty %s for edits", key => {
+    const invalid = { ...basePlan, plan: [{ ...basePlan.plan[0], [key]: [] }] };
+    expect(() => validateAgainstSchema(invalid, planSchema, { schemaName })).toThrow(/at least 1 item/i);
+  });
 
+  it("caps an action at five steps", () => {
+    const invalid = { ...basePlan, plan: [{ ...basePlan.plan[0], steps: Array(6).fill("step") }] };
+    expect(() => validateAgainstSchema(invalid, planSchema, { schemaName })).toThrow(/at most 5 item/i);
+  });
+
+  it("still allows a no-op without proposing any edits", () => {
+    const valid = { ...basePlan, noop: true, plan: [], reason: "No applicable changes" };
     expect(() => validateAgainstSchema(valid, planSchema, { schemaName })).not.toThrow();
   });
 

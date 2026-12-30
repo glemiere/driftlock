@@ -78,7 +78,7 @@ function validate(
     const patterns = resolvedSchema.patternProperties ?? {};
 
     for (const key of required) {
-      if (!(key in obj)) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key)) {
         throw new Error(
           `${schemaName} validation failed at ${path}: missing required key "${key}".`
         );
@@ -86,7 +86,10 @@ function validate(
     }
 
     for (const [key, val] of Object.entries(obj)) {
-      if (key in properties) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        throw new Error(`${schemaName} validation failed at ${path}: reserved key "${key}".`);
+      }
+      if (Object.prototype.hasOwnProperty.call(properties, key)) {
         validate(val, properties[key], rootSchema, schemaName, `${path}.${key}`, allowPartial);
         continue;
       }
@@ -205,7 +208,9 @@ function validate(
     return;
   }
 
-  // If no type specified, accept any.
+  if (resolvedSchema.type === "null" && value !== null) {
+    throw new Error(`${schemaName} validation failed at ${path}: expected null.`);
+  }
 }
 
 function resolveRef(

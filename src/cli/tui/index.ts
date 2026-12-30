@@ -12,7 +12,11 @@ import {
 } from "./state";
 
 export const tui = {
-  init: initTui,
+  init() {
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", terminate);
+    initTui();
+  },
   logLeft,
   logRight,
   updateLeft,
@@ -26,11 +30,15 @@ export const tui = {
   getExitReason,
   resize,
   render: tuiRender,
-  shutdown,
+  shutdown() {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+    shutdown();
+  },
   initBorders,
   startRainbowBorder,
 };
 
+const interrupt = () => requestExit("SIGINT");
+const terminate = () => requestExit("SIGTERM");
 process.on("exit", shutdown);
-process.on("SIGINT", () => requestExit("SIGINT"));
-process.on("SIGTERM", () => requestExit("SIGTERM"));

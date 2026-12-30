@@ -1,15 +1,13 @@
-import path from "node:path";
+import { assertPathsInScope } from "../git/git-manager";
 import { tui } from "../../cli/tui";
-import { executePlanStep, type ExecutorThread, type ExecutePlanStepResult } from "./execute-plan-step";
+import { executePlanStep, type ExecutePlanStepResult } from "./execute-plan-step";
 import { validateExecuteStep } from "./validate-execute-step";
-import type { ReasoningEffort } from "../config-loader";
 import { captureWorktreeSnapshot, diffWorktreeSnapshots } from "../git/worktree";
 import {
   type ExecuteStepPhaseArgs,
   type StepPhaseResult,
-  type StepTracker,
 } from "../types/orchestrator.types";
-import { collectFiles, readSnapshots } from "./snapshots";
+import { readSnapshots } from "./snapshots";
 
 const NOTHING_TO_CHANGE_PHRASES = [
   "nothing to change",
@@ -68,11 +66,6 @@ function isTestRunnerStartupFailureSummary(summary: string | undefined): boolean
   return summaryIncludes(summary, TEST_RUNNER_STARTUP_PHRASES);
 }
 
-function failStepDueToThreadLimit(auditorName: string, stepText: string): StepPhaseResult {
-  tui.logLeft(`[${auditorName}] thread attempts exhausted for step: ${stepText}`, "error");
-  return { kind: "abort" };
-}
-
 function formatStepText(
   stepText: string,
   additionalContext: string,
@@ -91,12 +84,12 @@ function handleExecutorFailure(
 ): StepPhaseResult {
   if (isTestRunnerStartupFailureSummary(result.summary)) {
     tui.logLeft(
-      `[${auditorName}] test runner failed to start; skipping step: ${
+      `[${auditorName}] test runner failed to start. Aborting step: ${
         result.summary || "no summary"
       }`,
       "warn"
     );
-    return { kind: "noop", reason: result.summary || "test runner failed to start" };
+    return { kind: "abort" };
   }
 
   tui.logLeft(
@@ -148,366 +141,68 @@ function handleExecutorFailure(
   return { kind: "retry", additionalContext: result.summary || "executor failed" };
 }
 
-async function runExecutor(args: {
-  stepText: string;
-  mode: "apply" | "fix_regression";
-  model: string;
-  reasoning?: ReasoningEffort;
-  workingDirectory: string;
-  additionalDirectories?: string[];
-  formatterPath: string;
-  schemaPath: string;
-  coreContext?: string | null;
-  excludePaths: string[];
-  additionalContext: string;
-  turnTimeoutMs?: number;
-  auditorName: string;
-  thread: ExecutorThread | null;
-}): Promise<StepPhaseResult> {
-  const {
-    stepText,
-    mode,
-    model,
-    reasoning,
-    workingDirectory,
-    additionalDirectories,
-    formatterPath,
-    schemaPath,
-    coreContext,
-    excludePaths,
-    additionalContext,
-    turnTimeoutMs,
-    auditorName,
-    thread,
-  } = args;
-
-  const { result, thread: usedThread } = await executePlanStep({
-    stepText: formatStepText(stepText, additionalContext, mode),
-    mode,
-    model,
-    reasoning,
-    workingDirectory,
-    additionalDirectories,
-    formatterPath,
-    schemaPath,
-    coreContext,
-    excludePaths,
-    turnTimeoutMs,
-    onEvent: (text) => tui.logRight(text),
-    onInfo: (text) => tui.logLeft(text),
-    thread,
-  });
-
-  if (!result) {
-    tui.logLeft(
-      `[${auditorName}] executor returned no result for step: ${stepText} (possible Codex error)`,
-      "error"
-    );
-    return { kind: "abort", thread: usedThread ?? thread };
-  }
-
-  if (!result.success) {
-    const failure = handleExecutorFailure(result, auditorName, mode);
-    failure.thread = usedThread ?? thread;
-    return failure;
-  }
-
-  return {
-    kind: "proceed",
-    execution: result,
-    codeSnapshots: {},
-    thread: usedThread ?? thread ?? null,
-  };
-}
-
-async function runExecuteStepValidator(args: {
-  auditorName: string;
-  mode: "apply" | "fix_regression";
-  stepText: string;
-  execution: ExecutePlanStepResult;
-  coreContext?: string | null;
-  workingDirectory: string;
-  executeStepValidatorPath?: string;
-  executeStepValidatorModel?: string;
-  executeStepValidatorReasoning?: ReasoningEffort;
-  validateSchemaPath?: string;
-  turnTimeoutMs?: number;
-  thread: ExecutorThread | null;
-}): Promise<StepPhaseResult> {
-  const {
-    auditorName,
-    mode,
-    stepText,
-    execution,
-    coreContext,
-    workingDirectory,
-    executeStepValidatorPath,
-    executeStepValidatorModel,
-    executeStepValidatorReasoning,
-    validateSchemaPath,
-    turnTimeoutMs,
-    thread,
-  } = args;
-
-  // Skip executor validation for regression attempts; allow the quality gate to enforce safety.
-  if (mode === "fix_regression") {
-    return { kind: "proceed", execution, codeSnapshots: {}, thread };
-  }
-
-  if (!executeStepValidatorPath || !executeStepValidatorModel || !validateSchemaPath) {
-    return { kind: "proceed", execution, codeSnapshots: {}, thread };
-  }
-
-  const executionValidation = await validateExecuteStep({
-    stepDescription: stepText,
-    executorResult: execution,
-    validatorPath: executeStepValidatorPath,
-    validateSchemaPath,
-    model: executeStepValidatorModel,
-    reasoning: executeStepValidatorReasoning,
-    workingDirectory,
-    coreContext,
-    turnTimeoutMs,
-    onEvent: (text) => tui.logRight(text),
-    onInfo: (text) => tui.logLeft(text),
-  });
-
-  if (!executionValidation.valid) {
-    tui.logLeft(
-      `[${auditorName}] execute-step validation failed (${mode}): ${
-        executionValidation.reason || "unknown"
-      }`,
-      "warn"
-    );
-    return {
-      kind: "retry",
-      additionalContext: `Execute-step validation failed: ${
-        executionValidation.reason || "unknown"
-      }`,
-      thread,
-    };
-  }
-
-  return { kind: "proceed", execution, codeSnapshots: {}, thread };
-}
-
-async function createExecutionResult(
-  execution: ExecutePlanStepResult,
-  workingDirectory: string,
-  thread: ExecutorThread | null,
-  filesForSnapshot?: string[]
-): Promise<StepPhaseResult> {
-  const snapshotTargets =
-    filesForSnapshot && filesForSnapshot.length > 0
-      ? new Set(filesForSnapshot)
-      : collectFiles(execution);
-  const codeSnapshots = await readSnapshots(Array.from(snapshotTargets), workingDirectory);
-
-  return { kind: "proceed", execution, codeSnapshots, thread };
-}
-
-function partitionExcludedPaths(
-  files: string[],
-  workingDirectory: string,
-  excludePaths: string[]
-): { included: string[]; excluded: string[] } {
-  if (!excludePaths || excludePaths.length === 0) {
-    return { included: files, excluded: [] };
-  }
-
-  const normalizedExcluded = excludePaths.map((excluded) => path.resolve(excluded));
-  const included: string[] = [];
-  const excluded: string[] = [];
-
-  for (const file of files) {
-    const absolute = path.resolve(workingDirectory, file);
-    const hitsExcluded = normalizedExcluded.some(
-      (excludedPath) =>
-        absolute === excludedPath || absolute.startsWith(`${excludedPath}${path.sep}`)
-    );
-    if (hitsExcluded) {
-      excluded.push(file);
-    } else {
-      included.push(file);
-    }
-  }
-
-  return { included, excluded };
-}
-
 export async function executeStepPhase(args: ExecuteStepPhaseArgs): Promise<StepPhaseResult> {
-  const {
-    stepText,
-    mode,
-    model,
-    reasoning,
-    workingDirectory,
-    additionalDirectories,
-    formatterPath,
-    schemaPath,
-    coreContext,
-    excludePaths,
-    additionalContext,
-    turnTimeoutMs,
-    auditorName,
-    tracker,
-    executeStepValidatorPath,
-    executeStepValidatorModel,
-    executeStepValidatorReasoning,
-    validateSchemaPath,
-    thread,
-  } = args;
+  const { auditorName, workingDirectory, stepText, mode, tracker, excludePaths, allowedPaths } = args;
+  let thread = args.thread;
+  const abort = (reason: string): StepPhaseResult => {
+    tui.logLeft(`[${auditorName}] ${reason}`, "error");
+    return { kind: "abort", thread };
+  };
+  if (!tracker.recordAttempt()) return abort("Step attempt limit reached.");
+  const before = await captureWorktreeSnapshot(workingDirectory);
+  if (!before) return abort("Cannot verify Git status before execution.");
 
-  if (!tracker.recordAttempt()) {
-    const failure = failStepDueToThreadLimit(auditorName, stepText);
-    failure.thread = thread;
-    return failure;
-  }
-
-  const workspaceBefore = await captureWorktreeSnapshot(workingDirectory);
-  const execution = await runExecutor({
-    stepText,
-    mode,
-    model,
-    reasoning,
-    workingDirectory,
-    additionalDirectories,
-    formatterPath,
-    schemaPath,
-    coreContext,
-    excludePaths,
-    additionalContext,
-    turnTimeoutMs,
-    auditorName,
-    thread,
+  const events = {
+    onEvent: (text: string) => tui.logRight(text),
+    onInfo: (text: string) => tui.logLeft(text),
+  };
+  const { result, thread: usedThread } = await executePlanStep({
+    ...args, ...events,
+    stepText: formatStepText(stepText, args.additionalContext, mode),
   });
+  thread = usedThread ?? thread;
+  if (!result) return abort("Executor returned no result.");
 
-  const workspaceAfter = await captureWorktreeSnapshot(workingDirectory);
-  let workspaceChangedFiles: string[] | null = null;
-  if (workspaceBefore && workspaceAfter) {
-    const changed = diffWorktreeSnapshots(workspaceBefore, workspaceAfter);
-    const partitioned = partitionExcludedPaths(changed, workingDirectory, excludePaths);
-    workspaceChangedFiles = partitioned.included;
+  const after = await captureWorktreeSnapshot(workingDirectory);
+  if (!after) return abort("Cannot verify Git status after execution.");
+  const changed = diffWorktreeSnapshots(before, after);
+  try {
+    assertPathsInScope(workingDirectory, changed, { allowedPaths, excludePaths });
+  } catch (error) {
+    return abort(String(error));
+  }
+  if (!result.success) {
+    if (changed.length) return abort("Executor failed after editing the worktree.");
+    return { ...handleExecutorFailure(result, auditorName, mode), thread };
+  }
+  if (!changed.length) {
+    if (isNothingToChangeSummary(result.summary)) return { kind: "noop", reason: result.summary, thread };
+    return abort("Executor reported success without any file changes.");
+  }
 
-    if (partitioned.excluded.length > 0) {
-      tui.logLeft(
-        `[${auditorName}] workspace changes include excluded paths: ${partitioned.excluded.join(
-          ", "
-        )}`,
-        "error"
-      );
-      return { kind: "abort", thread: execution.thread ?? thread };
+  // Keep all changes for this step visible to the validators across retries.
+  const stepFiles = args.stepFiles ?? new Set<string>();
+  for (const file of changed) stepFiles.add(file);
+  const files = [...stepFiles];
+  const execution = { ...result, filesTouched: files, filesWritten: files };
+  if (args.executeStepValidatorPath && args.executeStepValidatorModel && args.validateSchemaPath) {
+    const validation = await validateExecuteStep({
+      ...events,
+      stepDescription: stepText,
+      executorResult: execution,
+      validatorPath: args.executeStepValidatorPath,
+      validateSchemaPath: args.validateSchemaPath,
+      model: args.executeStepValidatorModel,
+      reasoning: args.executeStepValidatorReasoning,
+      workingDirectory,
+      coreContext: args.coreContext,
+      turnTimeoutMs: args.turnTimeoutMs,
+    });
+    if (!validation.valid) {
+      const additionalContext = `Executor validation failed: ${validation.reason || "unknown"}`;
+      return { kind: "retry", additionalContext, thread };
     }
   }
-
-  if (execution.kind === "proceed") {
-    if (!workspaceChangedFiles) {
-      tui.logLeft(
-        `[${auditorName}] executor reported success but git status is unavailable; aborting step: ${stepText}`,
-        "warn"
-      );
-      return { kind: "abort", thread: execution.thread ?? null };
-    }
-
-    if (isNothingToChangeSummary(execution.execution.summary)) {
-      const threadRef = execution.thread ?? null;
-      if (!workspaceChangedFiles) {
-        tui.logLeft(
-          `[${auditorName}] executor reported no changes but git status is unavailable; aborting step: ${stepText}`,
-          "warn"
-        );
-        return { kind: "abort", thread: threadRef };
-      }
-      if (workspaceChangedFiles.length === 0) {
-        return {
-          kind: "noop",
-          reason: execution.execution.summary || "no changes needed",
-          thread: threadRef,
-        };
-      }
-      tui.logLeft(
-        `[${auditorName}] executor reported no changes but git detected modifications: ${workspaceChangedFiles.join(
-          ", "
-        )}`,
-        "warn"
-      );
-    }
-  }
-
-  if (execution.kind === "noop") {
-    const threadRef = execution.thread ?? null;
-    if (!workspaceChangedFiles) {
-      tui.logLeft(
-        `[${auditorName}] executor reported no changes but git status is unavailable; aborting step: ${stepText}`,
-        "warn"
-      );
-      return { kind: "abort", thread: threadRef };
-    }
-
-    if (workspaceChangedFiles.length > 0) {
-      tui.logLeft(
-        `[${auditorName}] executor reported no changes but git detected modifications: ${workspaceChangedFiles.join(
-          ", "
-        )}`,
-        "warn"
-      );
-      return { kind: "abort", thread: threadRef };
-    }
-
-    tui.logLeft(
-      `[${auditorName}] no changes detected; skipping step: ${stepText}`,
-      "success"
-    );
-    return { kind: "noop", reason: execution.reason, thread: threadRef };
-  }
-
-  if (execution.kind !== "proceed") {
-    if (workspaceChangedFiles && workspaceChangedFiles.length > 0) {
-      tui.logLeft(
-        `[${auditorName}] executor failed but workspace changed (${workspaceChangedFiles.length} file(s)): ${workspaceChangedFiles.join(
-          ", "
-        )}`,
-        "warn"
-      );
-    }
-    return execution;
-  }
-
-  if (workspaceChangedFiles && workspaceChangedFiles.length === 0) {
-    tui.logLeft(
-      `[${auditorName}] executor reported success but git detected no file changes for step: ${stepText}`,
-      "warn"
-    );
-    return { kind: "abort", thread: execution.thread ?? null };
-  }
-
-  if (workspaceChangedFiles && workspaceChangedFiles.length > 0) {
-    execution.execution.filesTouched = workspaceChangedFiles;
-    execution.execution.filesWritten = workspaceChangedFiles;
-  }
-
-  const validation = await runExecuteStepValidator({
-    auditorName,
-    mode,
-    stepText,
-    execution: execution.execution,
-    coreContext,
-    workingDirectory,
-    executeStepValidatorPath,
-    executeStepValidatorModel,
-    executeStepValidatorReasoning,
-    validateSchemaPath,
-    turnTimeoutMs,
-    thread: execution.thread ?? null,
-  });
-  if (validation.kind !== "proceed") {
-    return validation;
-  }
-
-  return createExecutionResult(
-    execution.execution,
-    workingDirectory,
-    execution.thread ?? null,
-    workspaceChangedFiles ?? undefined
-  );
+  const codeSnapshots = await readSnapshots(files, workingDirectory);
+  return { kind: "proceed", execution, codeSnapshots, thread };
 }

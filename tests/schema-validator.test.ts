@@ -12,6 +12,24 @@ const simpleSchema = {
 };
 
 describe("schema-validator", () => {
+  it("distinguishes nullable strings from arbitrary JSON", () => {
+    const schema = { oneOf: [{ type: "string" }, { type: "null" }] };
+    for (const value of ["lint --fix", null]) validateAgainstSchema(value, schema);
+    for (const value of [true, 0, {}]) expect(() => validateAgainstSchema(value, schema)).toThrow(/oneOf/);
+  });
+
+  it("rejects reserved properties even in free-form dictionaries", () => {
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(() => validateAgainstSchema({ [key]: {} }, { type: "object" })).toThrow(/reserved key/);
+    }
+  });
+
+  it("rejects timeout values that would overflow the Node timer", () => {
+    const schema = { type: "integer", maximum: 2147483647 };
+    validateAgainstSchema(2147483647, schema);
+    expect(() => validateAgainstSchema(2147483648, schema)).toThrow(/maximum/);
+  });
+
   it("passes valid object", () => {
     expect(() =>
       validateAgainstSchema(

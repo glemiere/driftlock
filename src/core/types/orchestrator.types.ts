@@ -2,9 +2,6 @@ import type { DriftlockConfig, ReasoningEffort } from "../config-loader";
 import type { ExecutePlanStepResult, ExecutorThread } from "../step/execute-plan-step";
 import type { CommandResult } from "../utils/run-commands";
 
-export type NoopPlan = { noop: true; reason?: string };
-export type PlanResult = unknown | null;
-
 export type PlanContext = {
   planFormatter: string;
   planSchema: unknown;
@@ -16,42 +13,26 @@ export type PlanContext = {
   coreContext: string | null;
 };
 
-export type GeneratePlanArgs = {
-  auditorName: string;
-  auditorPath: string;
-  config: DriftlockConfig;
-  context: PlanContext;
-  thread?: import("../plan/build-plan").PlanThread | null;
-  revision?: import("../plan/build-plan").PlanRevisionContext;
-};
-
-export type ValidatePlanArgs = {
-  auditorName: string;
-  plan: unknown;
-  config: DriftlockConfig;
-  context: PlanContext;
-};
-
 export type StepQualityGateResult = {
   passed: boolean;
   additionalContext?: string;
 };
 
 export type PlanItem = {
-  action?: string;
-  why?: string;
-  filesInvolved?: string[];
-  steps?: string[];
-  category?: string;
-  risk?: string;
-  supportiveEvidence?: string[];
+  action: string;
+  why: string;
+  filesInvolved: string[];
+  steps: string[];
+  category: string;
+  risk: "LOW" | "MEDIUM" | "HIGH";
+  supportiveEvidence: string[];
 };
 
 export type ParsedPlan = {
   plan: PlanItem[];
-  noop?: boolean;
-  reason?: string;
-  name?: string;
+  noop: boolean;
+  reason: string;
+  name: string;
 };
 
 export type StepPhaseResult =
@@ -76,6 +57,8 @@ export type ExecuteStepPhaseArgs = {
   schemaPath: string;
   coreContext?: string | null;
   excludePaths: string[];
+  allowedPaths?: readonly string[];
+  stepFiles?: Set<string>;
   workingDirectory: string;
   additionalDirectories?: string[];
   additionalContext: string;
@@ -104,41 +87,3 @@ export type QualityStageContext = {
   onCondenseTestFailure?: (stdout: string, stderr: string) => Promise<string | undefined>;
   touchedFiles?: string[];
 };
-
-export type StepRuntime = {
-  auditorName: string;
-  config: DriftlockConfig;
-  context: PlanContext;
-  stepLabelPrefix: string;
-  gateFailureFallback: string;
-  model: string;
-  regressionModel: string;
-  validatorModel: string;
-  reasoning?: ReasoningEffort;
-  regressionReasoning?: ReasoningEffort;
-  validatorReasoning?: ReasoningEffort;
-  executeStepValidatorPath?: string;
-  executeStepValidatorModel?: string;
-  executeStepValidatorReasoning?: ReasoningEffort;
-  cwd: string;
-  artifactsDirectory?: string;
-  additionalDirectories?: string[];
-  excludePaths: string[];
-  turnTimeoutMs?: number;
-  condense: (stdout: string, stderr: string) => Promise<string | undefined>;
-};
-
-export type StepExecutionState = {
-  regressionAttempts: number;
-  additionalContext: string;
-  tracker: StepTracker;
-  initialSnapshots: Record<string, string>;
-  thread: ExecutorThread | null;
-};
-
-export type StepDetails = {
-  displayStep: string;
-  stepWithContext: string;
-};
-
-export type PhaseDecision = "proceed" | "completed" | "abort";

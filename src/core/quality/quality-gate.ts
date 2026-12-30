@@ -1,7 +1,8 @@
+import { stripVTControlCharacters } from "node:util";
 import { runCommand, type CommandResult } from "../utils/run-commands";
 
 const DEFAULT_TAIL_CHARS = 4000;
-const ANSI_REGEX = /\u001b\[[0-9;]*[A-Za-z]/g;
+const MAX_OUTPUT_CHARS = 256 * 1024;
 
 export type QualityGateResult = {
   ok: boolean;
@@ -61,13 +62,15 @@ function maybePrettyJson(text: string): string {
   return parsedLines.join("\n");
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(ANSI_REGEX, "");
+function summarizeStream(text: string): string {
+  const plain = stripVTControlCharacters(text);
+  // Avoid parsing and pretty-printing megabytes of line-delimited build logs.
+  return tail(plain.length > DEFAULT_TAIL_CHARS ? plain : maybePrettyJson(plain));
 }
 
 function makeSummary(stage: QualityGateResult["lastStage"], result: CommandResult): string {
-  const stdout = tail(maybePrettyJson(stripAnsi(result.stdout || "")));
-  const stderr = tail(maybePrettyJson(stripAnsi(result.stderr || "")));
+  const stdout = summarizeStream(result.stdout);
+  const stderr = summarizeStream(result.stderr);
   const lines = [`stage=${stage}`, `code=${result.code}`];
   if (stdout) {
     lines.push("stdout:", stdout);
@@ -78,32 +81,23 @@ function makeSummary(stage: QualityGateResult["lastStage"], result: CommandResul
   return lines.join("\n");
 }
 
-export async function runBuild(
+export async function runQualityCommand(
   cmd: string,
   cwd: string,
   onStdout?: (chunk: string) => void,
-  onStderr?: (chunk: string) => void
+  onStderr?: (chunk: string) => void,
+  timeoutMs = 20 * 60 * 1000
 ): Promise<CommandResult> {
-  return runCommand(cmd, cwd, { env: { CI: process.env.CI ?? "true" }, onStdout, onStderr });
+  return runCommand(cmd, cwd, {
+    env: { CI: process.env.CI ?? "true" },
+    onStdout,
+    onStderr,
+    timeoutMs,
+    maxOutputChars: MAX_OUTPUT_CHARS,
+  });
 }
 
-export async function runTest(
-  cmd: string,
-  cwd: string,
-  onStdout?: (chunk: string) => void,
-  onStderr?: (chunk: string) => void
-): Promise<CommandResult> {
-  return runCommand(cmd, cwd, { env: { CI: process.env.CI ?? "true" }, onStdout, onStderr });
-}
-
-export async function runLint(
-  cmd: string,
-  cwd: string,
-  onStdout?: (chunk: string) => void,
-  onStderr?: (chunk: string) => void
-): Promise<CommandResult> {
-  return runCommand(cmd, cwd, { env: { CI: process.env.CI ?? "true" }, onStdout, onStderr });
-}
+export { runQualityCommand as runBuild, runQualityCommand as runTest, runQualityCommand as runLint };
 
 export function summarizeQualityFailure(
   stage: QualityGateResult["lastStage"],

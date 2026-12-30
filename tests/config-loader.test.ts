@@ -60,7 +60,10 @@ describe("config-loader", () => {
     expect(typeof config.pullRequest.gitHostSaas).toBe("string");
     expect(path.isAbsolute(config.pullRequest.formatter.path)).toBe(true);
     expect(path.isAbsolute(config.pullRequest.formatter.schema)).toBe(true);
-    expect(typeof config.pullRequest.formatter.model).toBe("string");
+    expect(config.pullRequest.enabled).toBe(false);
+    expect(config.baselines?.quality?.enabled).toBe(false);
+    expect(config.model).toBe("auto");
+    expect(config.qualityGate.timeoutMs).toBe(1200000);
     expect(typeof config.pullRequest.formatter.reasoning).toBe("string");
     expect(typeof config.maxPlanRetries).toBe("number");
     expect(typeof config.maxValidationRetries).toBe("number");

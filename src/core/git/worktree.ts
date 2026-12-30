@@ -1,93 +1,86 @@
-import { promises as fs } from "node:fs";
-import path from "node:path";
+import { constants, promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
-import { runCommand } from "../utils/run-commands";
+import { git } from "./git-cli";
+import { inspectWorktreeFile } from "./worktree-file";
 
 export type WorktreeSnapshot = {
   files: Map<string, string | null>;
 };
 
+export type WorktreeChanges = Map<string, "tracked" | "staged-deletion" | "untracked">;
+
+// Porcelain v1 reports paths relative to the repository root. Disable rename
+// detection so both sides of a move are checked independently, and enumerate
+// untracked files even when the user's status.showUntrackedFiles is "no".
+export async function readWorktreeChanges(cwd: string): Promise<WorktreeChanges> {
+  if ((await git(cwd, ["rev-parse", "--show-prefix"])).trim()) {
+    throw new Error("Run Driftlock from the Git repository root.");
+  }
+  const status = await git(cwd, [
+    "status", "--porcelain=v1", "-z", "--untracked-files=all",
+    "--ignore-submodules=none", "--no-renames",
+  ]);
+  const paths: WorktreeChanges = new Map();
+  for (const entry of status.split("\0")) {
+    if (!entry) continue;
+    const file = entry.slice(3);
+    if (entry[2] !== " " || !file || file.includes("\uFFFD")) {
+      throw new Error("Git returned an unreadable path.");
+    }
+    if (file.endsWith("/")) {
+      throw new Error(`Nested repository cannot be automatically staged: ${file}`);
+    }
+    if (paths.has(file)) {
+      throw new Error(`Both a tracked and an untracked change exist for ${file}. Inspect the worktree.`);
+    }
+    const status = entry.slice(0, 2);
+    if (status.includes("U") || status === "DD" || status === "AA") {
+      throw new Error(`Unresolved Git conflict in ${file}.`);
+    }
+    paths.set(file, status === "??" ? "untracked" : status === "D " ? "staged-deletion" : "tracked");
+  }
+  return paths;
+}
+
 export async function captureWorktreeSnapshot(
   cwd: string
 ): Promise<WorktreeSnapshot | null> {
-  const status = await runCommand("git status --porcelain=v1 -z", cwd);
-  if (!status.ok) return null;
-
-  const paths = parseStatusPaths(status.stdout);
-  const unique = Array.from(new Set(paths));
-  const files = new Map<string, string | null>();
-
-  for (const file of unique) {
-    const hash = await hashFile(cwd, file);
-    files.set(file, hash);
+  try {
+    const files = new Map<string, string | null>();
+    const root = await fs.realpath(cwd);
+    for (const file of (await readWorktreeChanges(cwd)).keys()) {
+      files.set(file, await hashFile(root, file));
+    }
+    return { files };
+  } catch {
+    // A partial snapshot cannot safely determine whether a step changed files.
+    return null;
   }
-
-  return { files };
 }
 
 export function diffWorktreeSnapshots(
   before: WorktreeSnapshot,
   after: WorktreeSnapshot
 ): string[] {
-  const changed = new Set<string>();
-
-  for (const file of after.files.keys()) {
-    if (!before.files.has(file)) {
-      changed.add(file);
-    }
-  }
-
-  for (const file of before.files.keys()) {
-    if (!after.files.has(file)) {
-      changed.add(file);
-    }
-  }
-
-  for (const file of after.files.keys()) {
-    if (!before.files.has(file)) continue;
-    if (before.files.get(file) !== after.files.get(file)) {
-      changed.add(file);
-    }
-  }
-
-  return Array.from(changed).sort();
+  const files = new Set([...before.files.keys(), ...after.files.keys()]);
+  return [...files].filter(file => before.files.get(file) !== after.files.get(file)).sort();
 }
 
-function parseStatusPaths(output: string): string[] {
-  if (!output) return [];
-  const entries = output.split("\0").filter(Boolean);
-  const files: string[] = [];
-
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i];
-    if (entry.length < 3) continue;
-    const status = entry.slice(0, 2);
-    const pathPart = entry.slice(3);
-    if (!pathPart) continue;
-
-    const isRenameOrCopy = status.includes("R") || status.includes("C");
-    if (isRenameOrCopy) {
-      const next = entries[i + 1];
-      if (next) {
-        files.push(pathPart);
-        files.push(next);
-        i += 1;
-        continue;
-      }
+async function hashFile(root: string, file: string): Promise<string | null> {
+  const { absolute, stat } = await inspectWorktreeFile(root, file);
+  if (!stat) return null;
+  const hash = createHash("sha256").update(String(stat.mode)).update("\0");
+  if (stat.isSymbolicLink()) {
+    hash.update(await fs.readlink(absolute));
+  } else if (stat.isFile()) {
+    const handle = await fs.open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      for await (const chunk of handle.createReadStream()) hash.update(chunk);
+    } finally {
+      await handle.close();
     }
-
-    files.push(pathPart);
+  } else {
+    throw new Error(`Cannot snapshot non-file path: ${file}`);
   }
-
-  return files;
-}
-
-async function hashFile(cwd: string, file: string): Promise<string | null> {
-  const fullPath = path.resolve(cwd, file);
-  try {
-    const content = await fs.readFile(fullPath);
-    return createHash("sha1").update(content).digest("hex");
-  } catch {
-    return null;
-  }
+  return hash.digest("hex");
 }

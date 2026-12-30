@@ -1,9 +1,6 @@
+import { runJsonTurn, startThread } from "../utils/codex-turn";
 import {
-  createTurnTimeout,
-  dynamicImport,
-  extractAgentText,
   formatCodexError,
-  formatEvent,
   normalizeModelReasoningEffort,
 } from "../utils/codex-utils";
 import { readJsonFile, readTextFile } from "../../utils/fs";
@@ -11,8 +8,6 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ReasoningEffort } from "../config-loader";
-
-type RunStreamed = typeof import("@openai/codex-sdk").Thread.prototype.runStreamed;
 
 export type TestFailureSummary = {
   summary: string;
@@ -58,9 +53,7 @@ export async function summarizeTestFailures(options: {
 
     const formatter = await readTextFile(formatterPath);
     const schema = (await readJsonFile(schemaPath)) as unknown;
-    const { Codex } = await dynamicImport<typeof import("@openai/codex-sdk")>("@openai/codex-sdk");
-    const codex = new Codex();
-    const thread = codex.startThread({
+    const thread = await startThread({
       model,
       modelReasoningEffort: normalizeModelReasoningEffort(model, reasoning),
       workingDirectory,
@@ -77,46 +70,7 @@ export async function summarizeTestFailures(options: {
       stderrChars: stderr?.length ?? 0,
     });
 
-    const timeout = createTurnTimeout(turnTimeoutMs);
-    try {
-      const { events } = await thread.runStreamed(prompt, {
-        outputSchema: schema,
-        ...(timeout.signal ? { signal: timeout.signal } : {}),
-      });
-      for await (const event of events) {
-        const formatted = formatEvent("test-failure-condenser", event);
-        if (formatted && onEvent) {
-          onEvent(formatted);
-        }
-
-        const text = extractAgentText(event);
-        if (text) {
-          try {
-            const parsed = JSON.parse(text) as Partial<TestFailureSummary>;
-            if (typeof parsed.summary === "string") {
-              return {
-                summary: parsed.summary,
-                failingTests: parsed.failingTests,
-                failingFiles: parsed.failingFiles,
-                failureMessages: parsed.failureMessages,
-                rawSnippets: parsed.rawSnippets,
-              };
-            }
-          } catch {
-            // ignore parse errors; keep streaming
-          }
-        }
-      }
-
-      return null;
-    } catch (error) {
-      if (timeout.didTimeout() && timeout.timeoutMs) {
-        throw new Error(`Codex turn timed out after ${timeout.timeoutMs}ms.`);
-      }
-      throw error;
-    } finally {
-      timeout.clear();
-    }
+    return await runJsonTurn<TestFailureSummary>(thread, prompt, schema, "test-failure-condenser", turnTimeoutMs, onEvent);
   } catch (error) {
     const message = formatCodexError(error);
     onInfo?.(`[test-failure-condenser] Codex error: ${message}`);

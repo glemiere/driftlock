@@ -1,13 +1,9 @@
+import { runJsonTurn, startThread } from "../utils/codex-turn";
 import { readJsonFile, readTextFile } from "../../utils/fs";
 import type { ReasoningEffort } from "../config-loader";
 import {
-  createTurnTimeout,
-  dynamicImport,
-  extractAgentText,
   formatCodexError,
-  formatEvent,
   normalizeModelReasoningEffort,
-  parseJsonSafe,
 } from "../utils/codex-utils";
 
 export type PullRequestPlanSummary = {
@@ -59,9 +55,7 @@ export async function summarizePullRequest(options: {
       }`
     );
 
-    const { Codex } = await dynamicImport<typeof import("@openai/codex-sdk")>("@openai/codex-sdk");
-    const codex = new Codex();
-    const thread = codex.startThread({
+    const thread = await startThread({
       model,
       modelReasoningEffort: normalizeModelReasoningEffort(model, reasoning),
       workingDirectory,
@@ -76,38 +70,7 @@ export async function summarizePullRequest(options: {
       committedPlans,
     });
 
-    const timeout = createTurnTimeout(turnTimeoutMs);
-    try {
-      const { events } = await thread.runStreamed(prompt, {
-        outputSchema: schema,
-        ...(timeout.signal ? { signal: timeout.signal } : {}),
-      });
-      for await (const event of events) {
-        const formatted = formatEvent("pull-request", event);
-        if (formatted && onEvent) {
-          onEvent(formatted);
-        }
-
-        const text = extractAgentText(event);
-        if (!text) continue;
-        const parsed = parseJsonSafe(text);
-        if (!parsed || typeof parsed !== "object") continue;
-
-        const obj = parsed as Partial<PullRequestSummary>;
-        if (typeof obj.title === "string" && typeof obj.body === "string") {
-          return { title: obj.title, body: obj.body };
-        }
-      }
-
-      return null;
-    } catch (error) {
-      if (timeout.didTimeout() && timeout.timeoutMs) {
-        throw new Error(`Codex turn timed out after ${timeout.timeoutMs}ms.`);
-      }
-      throw error;
-    } finally {
-      timeout.clear();
-    }
+    return await runJsonTurn<PullRequestSummary>(thread, prompt, schema, "pull-request", turnTimeoutMs, onEvent);
   } catch (error) {
     const message = formatCodexError(error);
     onInfo?.(`[pull-request] Codex error: ${message}`);

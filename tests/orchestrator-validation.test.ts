@@ -1,37 +1,59 @@
-import { describe, expect, it, jest } from "@jest/globals";
-import { executePlanStep } from "../src/core/step/execute-plan-step";
+import { jest } from "@jest/globals";
+import { loadConfig } from "../src/core/config-loader";
+import { createPlanContext } from "../src/core/plan/planner";
+import { runStep } from "../src/core/step/pipeline";
+import { executeStepPhase } from "../src/core/step/step-runner";
 import { validateStep } from "../src/core/step/validate-step";
-import { checkQualityGateDisabled } from "../src/core/quality/quality-gate";
-import { ThreadAttemptTracker } from "../src/core/orchestrator";
+import { runStepQualityGate } from "../src/core/quality/quality-gate-runner";
 
-// This test file exists to assert that the orchestration glue uses the
-// attempt tracker and will fail fast when caps are reached. The full
-// end-to-end orchestration is covered by integration, so we keep this light.
+jest.mock("../src/core/step/step-runner", () => ({ executeStepPhase: jest.fn() }));
+jest.mock("../src/core/step/validate-step", () => ({ validateStep: jest.fn() }));
+jest.mock("../src/core/quality/quality-gate-runner", () => ({ runStepQualityGate: jest.fn() }));
+jest.mock("../src/cli/tui", () => ({ tui: { logLeft: jest.fn(), logRight: jest.fn() } }));
 
-jest.mock("../src/core/step/execute-plan-step", () => ({
-  executePlanStep: jest.fn(),
-}));
-jest.mock("../src/core/step/validate-step", () => ({
-  validateStep: jest.fn(),
-}));
+async function runtime() {
+  const config = await loadConfig();
+  config.maxRegressionAttempts = 1;
+  const context = await createPlanContext(config);
+  return { config, context, cwd: process.cwd(), scope: { allowedPaths: ["main.ts"] }, auditorName: "quality" };
+}
 
-jest.mock("../src/core/quality/quality-gate", () => ({
-  checkQualityGateDisabled: jest.fn(),
-}));
+beforeEach(() => {
+  jest.mocked(executeStepPhase).mockImplementation(async ({ mode, tracker }) => {
+    tracker.recordAttempt();
+    return {
+      kind: "proceed", codeSnapshots: { "main.ts": "fixed" }, thread: null,
+      execution: { mode, success: true, summary: "updated", filesWritten: ["main.ts"] },
+    };
+  });
+  jest.mocked(runStepQualityGate).mockResolvedValue({ passed: true });
+});
 
-describe("ThreadAttemptTracker (usage guard)", () => {
-  it("caps executor attempts", () => {
-    const tracker = new ThreadAttemptTracker(2);
-    expect(tracker.recordAttempt()).toBe(true);
-    expect(tracker.recordAttempt()).toBe(true);
-    expect(tracker.recordAttempt()).toBe(false);
+it("cannot skip semantic validation by going through repair mode", async () => {
+  jest.mocked(validateStep).mockResolvedValue({ valid: false, reason: "wrong change" });
+  expect(await runStep(await runtime(), "Repair main.ts")).toBe(false);
+  expect(validateStep).toHaveBeenCalledTimes(2);
+  expect(runStepQualityGate).not.toHaveBeenCalled();
+  const repair = jest.mocked(executeStepPhase).mock.calls[1][0];
+  expect(repair).toMatchObject({
+    stepText: "Repair main.ts", mode: "fix_regression", allowedPaths: ["main.ts"],
+    additionalContext: expect.stringContaining("wrong change"),
   });
 });
 
-describe("stubs wired for orchestrator validation", () => {
-  it("exports the mocked functions for future integration tests", () => {
-    expect(typeof executePlanStep).toBe("function");
-    expect(typeof validateStep).toBe("function");
-    expect(typeof checkQualityGateDisabled).toBe("function");
-  });
+it("rechecks final gate repairs and respects their attempt limit", async () => {
+  jest.mocked(validateStep).mockResolvedValue({ valid: true });
+  jest.mocked(runStepQualityGate).mockResolvedValue({ passed: false, additionalContext: "still red" });
+  expect(await runStep(await runtime(), "Preserve plan", "red build")).toBe(false);
+  expect(executeStepPhase).toHaveBeenCalledTimes(1);
+  expect(validateStep).toHaveBeenCalledTimes(1);
+  expect(runStepQualityGate).toHaveBeenCalledTimes(1);
+});
+
+it("only succeeds after a repair passes validation and the gate", async () => {
+  jest.mocked(validateStep).mockResolvedValue({ valid: true });
+  jest.mocked(runStepQualityGate).mockResolvedValueOnce({ passed: false, additionalContext: "test failed" });
+  expect(await runStep(await runtime(), "Update main.ts")).toBe(true);
+  expect(validateStep).toHaveBeenCalledTimes(2);
+  expect(runStepQualityGate).toHaveBeenCalledTimes(2);
 });

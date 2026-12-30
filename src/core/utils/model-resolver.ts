@@ -47,7 +47,7 @@ export function resolveAuditorReasoning(
 export function resolveExecuteStepModel(
   config: DriftlockConfig,
   auditorName?: string,
-  mode: ExecuteStepMode = "apply"
+  _mode: ExecuteStepMode = "apply"
 ): string {
   if (config.formatters.executeStep.model) {
     return config.formatters.executeStep.model;
@@ -66,7 +66,7 @@ export function resolveExecuteStepModel(
 export function resolveExecuteStepReasoning(
   config: DriftlockConfig,
   auditorName?: string,
-  mode: ExecuteStepMode = "apply"
+  _mode: ExecuteStepMode = "apply"
 ): ReasoningEffort | undefined {
   if (config.formatters.executeStep.reasoning) {
     return config.formatters.executeStep.reasoning;

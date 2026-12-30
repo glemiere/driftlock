@@ -3,7 +3,7 @@ import type { Config } from "jest";
 const config: Config = {
   roots: ["<rootDir>/tests"],
   testMatch: ["**/*.test.ts"],
-  verbose: true,
+  watchman: false,
   testLocationInResults: true,
   transform: {
     "^.+\\.ts$": ["ts-jest"]
