@@ -10,15 +10,21 @@ describe("tui debug log file", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "driftlock-tui-debug-"));
     const logPath = path.join(tmpDir, "output.txt");
 
-    tui.enableDebugLogFile(logPath);
-    tui.logLeft("Hello");
-    tui.logLeft("Boom", "error");
-    await tui.disableDebugLogFile();
-
-    const contents = fs.readFileSync(logPath, "utf8");
-    expect(contents).toMatch(/\[\d{2}:\d{2}:\d{2}\] Hello/);
-    expect(contents).toMatch(/\[\d{2}:\d{2}:\d{2}\] Boom/);
-    expect(contents).not.toMatch(/\u001b\[[0-9;]*[A-Za-z]/);
+    try {
+      tui.enableDebugLogFile(logPath);
+      try {
+        tui.logLeft("Hello");
+        tui.logLeft("Boom", "error");
+      } finally {
+        await tui.disableDebugLogFile();
+      }
+      const contents = fs.readFileSync(logPath, "utf8");
+      expect(contents).toMatch(/\[\d{2}:\d{2}:\d{2}\] Hello/);
+      expect(contents).toMatch(/\[\d{2}:\d{2}:\d{2}\] Boom/);
+      expect(contents).not.toMatch(/\u001b\[[0-9;]*[A-Za-z]/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

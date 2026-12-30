@@ -43,6 +43,19 @@ it("indexes unchanged context while restricting edit suggestions to the original
   expect(queue.focus("quality").hints).toMatchObject({ findings: [{ rule: "duplicate-block", path: "b.ts" }] });
 });
 
+it("prioritizes verification paths across test naming conventions", async () => {
+  const tests = ["test_users.py", "reader_test.go", "ImporterTest.java", "helper.spec.ts"];
+  for (const file of tests) {
+    await write(file, "");
+    scope.files.push(file);
+    scope.touches.set(file, 1);
+  }
+  const queue = new LeadQueue(scope, { paths: [] }, []);
+  await queue.initialize(root);
+  const { hotspots } = queue.focus("verification").hints as { hotspots: { path: string }[] };
+  expect(hotspots.slice(0, tests.length).map(item => item.path).sort()).toEqual(tests.sort());
+});
+
 it("rotates leads per auditor and refreshes copies when an original changes", async () => {
   const queue = new LeadQueue(scope, { paths: [] }, []);
   await queue.initialize(root);
@@ -57,6 +70,43 @@ it("rotates leads per auditor and refreshes copies when an original changes", as
   await queue.refresh(root, ["c.ts"]);
   expect(queue.focus("quality").priorityLeads).toEqual(["c.ts"]);
   expect(queue.summary("quality")).toContain("0/3 files");
+});
+
+it("gives routine findings to the most relevant selected specialist and shares urgent coverage", async () => {
+  const queue = new LeadQueue(scope, { paths: [] }, []);
+  await queue.initialize(root);
+  queue.assign(["quality", "verification", "consolidation"]);
+  expect(queue.focus("consolidation").targets?.map(item => item.rule)).toEqual(["duplicate-block"]);
+  expect(queue.focus("verification").targets?.map(item => item.rule)).toEqual(["suppression"]);
+  expect(queue.focus("quality").targets).toEqual([]);
+  expect(queue.summary("quality")).toContain("0 leads outside");
+  queue.assign(["quality", "modularity"]);
+  expect(queue.focus("quality").targets?.map(item => item.rule)).toEqual(["suppression"]);
+  expect(queue.focus("modularity").targets?.map(item => item.rule)).toEqual(["duplicate-block"]);
+  await write("c.ts", "<<<<<<< ours\none\n=======\ntwo\n>>>>>>> theirs\n");
+  await queue.refresh(root, ["c.ts"]);
+  for (const name of ["quality", "modularity"]) expect(queue.focus(name).priorityLeads).toEqual(["c.ts"]);
+  queue.assign(["quality"]);
+  expect(queue.focus("quality").targets).toHaveLength(2);
+});
+
+it("retains a hidden overlapping window when its first indexed instance disappears", async () => {
+  const rows = Array.from({ length: 15 }, (_, i) => `store.record("row-${i}", values[${i}]);`);
+  scope.files.push("d.ts");
+  scope.changed.clear();
+  await write("a.ts", rows.slice(0, 10).join("\n"));
+  await write("b.ts", rows.slice(5).join("\n"));
+  await write("c.ts", rows.join("\n"));
+  const incremental = new LeadQueue(scope, { paths: [] }, []);
+  await incremental.initialize(root);
+  await write("b.ts", "unique();");
+  await incremental.refresh(root, ["b.ts"]);
+  await write("d.ts", rows.slice(5).join("\n"));
+  await incremental.refresh(root, ["d.ts"]);
+  const fresh = new LeadQueue(scope, { paths: [] }, []);
+  await fresh.initialize(root);
+  expect(incremental.focus("quality").targets).toEqual(fresh.focus("quality").targets);
+  expect(incremental.focus("quality").targets).toHaveLength(2);
 });
 
 it("suggests quieter files per directory and rotates independently without expanding the edit boundary", async () => {

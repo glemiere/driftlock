@@ -15,7 +15,6 @@ import {
 import { captureWorktreeSnapshot, diffWorktreeSnapshots } from "../src/core/git/worktree";
 import { rollbackWorkingTree } from "../src/core/git/rollback";
 
-jest.mock("../src/cli/tui", () => ({ tui: { logLeft: jest.fn() } }));
 
 jest.setTimeout(30000);
 

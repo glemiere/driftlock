@@ -130,29 +130,43 @@ function mountReport() {
     const row = element("article");
     const heading = element("h3");
     heading.append(element("span", title(item.severity), item.severity + " badge"), title(item.rule));
-    row.append(heading, locationButton(item), element("p", item.message));
+    row.append(heading, locationButton(item), element("p", display(item.message)));
+    if (item.id) {
+      const issue = element("button", display(item.id), "location issue");
+      issue.title = "Copy finding ID";
+      issue.onclick = () => copy(item.id!, "Finding ID copied");
+      row.append(issue);
+    }
     if (item.related) {
-      const match = element("div", "Matches ", "related");
+      const match = element("div", item.rule === "duplicate-block" ? "Matches " : "Related ", "related");
       match.append(locationButton(item.related));
       row.append(match);
     }
     return row;
   }
 
+  function describeScope() {
+    const scope = [count(data.filesScanned, "source file")];
+    if (data.base) {
+      scope.push((data.findings.length - (data.grew ?? 0)) + " new", (data.grew ?? 0) + " grew",
+        data.existing + " existing", data.resolved.length + " resolved");
+    }
+    if (data.reduced?.length) scope.push(data.reduced.length + " reduced");
+    if (data.unobserved) scope.push(data.unobserved + " unverified");
+    if (data.paths.length) scope.push(data.paths.map(display).join(", "));
+    return scope.join("  ·  ");
+  }
+
   function render() {
     const all = resolved ? data.resolved : data.findings;
     get("headline").textContent = count(all.length,
-      resolved ? "resolved finding" : data.base ? "new finding" : "finding");
-    const scope = [count(data.filesScanned, "source file")];
-    if (data.base) scope.push(data.existing + " existing",
-      resolved ? data.findings.length + " new" : data.resolved.length + " resolved");
-    if (data.paths.length) scope.push(data.paths.map(display).join(", "));
-    get("scope").textContent = scope.join("  ·  ");
+      resolved ? "resolved finding" : data.base ? "new or growing finding" : "finding");
+    get("scope").textContent = describeScope();
     const query = search.value.trim().toLowerCase();
     const filtered = all.filter(item =>
       (!severity || item.severity === severity) &&
       (!rule.value || item.rule === rule.value) &&
-      (!query || [item.path, item.related?.path, item.message, item.rule]
+      (!query || [item.path, item.related?.path, item.message, item.rule, item.id]
         .some(value => value?.toLowerCase().includes(query)))
     );
     const total = filtered.length;
@@ -207,7 +221,7 @@ function mountReport() {
   get("revision").textContent = (data.base ? display(data.base.slice(0, 9)) + " → " : "") +
     "Working tree" + (data.head ? " · HEAD " + display(data.head.slice(0, 9)) : "");
   if (data.base) {
-    get("current").textContent = "New " + data.findings.length;
+    get("current").textContent = "Review " + data.findings.length;
     get("resolved").textContent = "Resolved " + data.resolved.length;
     get("tabs").hidden = false;
     get("review-title").hidden = true;
@@ -254,16 +268,18 @@ function mountReport() {
     get("hotspots").append(filter);
   }
   if (!data.hotspots.length) get("hotspots").textContent = "No files meet this threshold.";
-  const skipped = data.skipped.length + data.skippedInBase.length;
-  if (skipped) {
+  function showGaps() {
+    const skipped = data.skipped.length + data.skippedInBase.length;
+    if (!skipped) return;
     get("skipped").hidden = false;
-    get("omissions").textContent = "Skipped files · " + skipped;
+    get("omissions").textContent = "Coverage gaps · " + skipped;
     for (const [label, paths] of [["Current", data.skipped], ["Base", data.skippedInBase]] as const) {
       if (!paths.length) continue;
       get("skipped").append(element("p", label + " · showing " + Math.min(paths.length, 20) + " of " + paths.length));
       for (const path of paths.slice(0, 20)) get("skipped").append(element("code", display(path)));
     }
   }
+  showGaps();
   reset();
 }
 
@@ -324,6 +340,7 @@ article,.empty,#pager,details { border-top:1px solid var(--line); padding:20px 0
 h3 { font-size:16px; letter-spacing:-.25px; margin-bottom:7px }
 .badge { gap:5px; border-radius:5px; padding:2px 7px; color:var(--text); background:var(--tint); font-size:12px; letter-spacing:0 }
 .location { color:var(--accent); text-align:left; padding:0; border-radius:3px; max-width:100% }
+.location.issue { display:block; font-size:12px; margin-top:6px }
 .location:hover,.hotspot:hover code { text-decoration:underline }
 article p { margin-top:5px; font-size:14px }
 .related { margin-top:6px }

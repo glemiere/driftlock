@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { tui } from "../../cli/tui";
+import { progress } from "../utils/progress";
 import { git, runGitTool } from "./git-cli";
 import { readWorktreeChanges, type WorktreeChanges } from "./worktree";
 
@@ -20,6 +20,7 @@ export type ChangeScope = {
   excludePaths?: readonly string[];
   gitContext?: GitContext;
   seenTrees?: Set<string>;
+  approvedBase?: string;
   approvedTree?: string;
   approvedFiles?: string[];
 };
@@ -66,8 +67,17 @@ export async function ensureDriftlockBranch(cwd: string, isolated = false): Prom
     await git(cwd, ["switch", "--no-overwrite-ignore", "--create", branch, originalHead]);
   }
   await assertExpectedCheckout(ctx.worktree ?? cwd, ctx);
-  tui.logLeft(`Driftlock branch ${branch} in ${ctx.worktree ?? cwd}`, "success");
+  progress.log(`Driftlock branch ${branch} in ${ctx.worktree ?? cwd}`, "success");
   return ctx;
+}
+
+export async function resumeDriftlockBranch(cwd: string, branch: string, base: string, tip: string): Promise<GitContext> {
+  const originalBranch = await currentBranch(cwd);
+  if (await currentHead(cwd) !== base || (await git(cwd,["rev-parse","--verify","refs/heads/"+branch])).trim() !== tip) {
+    throw new Error("Campaign branch or base moved since its last verified checkpoint.");
+  }
+  await git(cwd,["switch","--no-overwrite-ignore","--no-guess","--",branch]);
+  return { branch, originalBranch, originalHead:base, didCreateBranch:true, expectedHead:tip };
 }
 
 export async function assertCleanWorkingTree(cwd: string, ctx?: GitContext): Promise<void> {
@@ -103,7 +113,7 @@ export async function restoreBranch(ctx: GitContext, cwd: string): Promise<void>
   } else {
     throw new Error("Missing original checkout. Cannot restore branch.");
   }
-  tui.logLeft(`Restored checkout: ${ctx.originalBranch ?? ctx.originalHead}`, "success");
+  progress.log(`Restored checkout: ${ctx.originalBranch ?? ctx.originalHead}`, "success");
 }
 
 export function assertPathsInScope(cwd: string, files: string[], scope: ChangeScope): void {
@@ -191,10 +201,10 @@ export async function pushBranch(ctx: GitContext, cwd: string): Promise<boolean>
     // publish an unverified tip.
     if (!ctx.expectedHead) throw new Error("No verified commit to push.");
     await git(cwd, ["push", "origin", `${ctx.expectedHead}:refs/heads/${ctx.branch}`]);
-    tui.logLeft(`Pushed branch ${ctx.branch} to origin.`, "success");
+    progress.log(`Pushed branch ${ctx.branch} to origin.`, "success");
     return true;
   } catch (error) {
-    tui.logLeft(`Failed to push branch ${ctx.branch}: ${error}`, "warn");
+    progress.log(`Failed to push branch ${ctx.branch}: ${error}`, "warn");
     return false;
   }
 }
@@ -220,7 +230,7 @@ export async function openPullRequest(
         "pr", "list", ...refs, "--state", "open", "--json", "url", "--jq", ".[0].url // empty",
       ])).trim();
       if (!url || url === "null") return false;
-      tui.logLeft(`PR already exists for branch ${ctx.branch}: ${url}`, "success");
+      progress.log(`PR already exists for branch ${ctx.branch}: ${url}`, "success");
       return true;
     } catch {
       return false;
@@ -229,7 +239,7 @@ export async function openPullRequest(
 
   async function create(args: string[]): Promise<void> {
     const url = (await runGitTool("gh", cwd, ["pr", "create", ...refs, ...args])).trim();
-    tui.logLeft(`Opened PR for branch ${ctx.branch}${url ? `: ${url}` : "."}`, "success");
+    progress.log(`Opened PR for branch ${ctx.branch}${url ? `: ${url}` : "."}`, "success");
   }
 
   if (await findExisting()) return;
@@ -241,7 +251,7 @@ export async function openPullRequest(
       await create(["--title", options.title, "--body-file", bodyPath]);
       return;
     } catch (error) {
-      tui.logLeft(`Could not create PR with a custom summary (${error}). Retrying with --fill.`, "warn");
+      progress.log(`Could not create PR with a custom summary (${error}). Retrying with --fill.`, "warn");
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

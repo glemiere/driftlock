@@ -62,19 +62,25 @@ describe("offline scan in a temporary Git repository", () => {
       head: (await git("rev-parse", "HEAD")).trim(),
       base,
       filesScanned: 5,
-      existing: 1,
+      // The original suppression covered run(), not changed().
+      existing: 0,
       findings: [
         { rule: "merge-conflict", path: "src/unmerged.ts" },
+        { rule: "suppression", path: "src/hot.ts", line: 2 },
         { rule: "suppression", path: "src/hot.ts", line: 4 },
         { rule: "duplicate-block", path: "src/a copy #1.ts", related: { path: "src/original.ts" } },
       ],
-      resolved: [{ rule: "suppression", path: "src/old.ts" }],
+      resolved: [
+        { rule: "suppression", path: "src/hot.ts", line: 1 },
+        { rule: "suppression", path: "src/old.ts" },
+      ],
       hotspots: [{ path: "src/hot.ts", commits: 2 }],
     });
-    expect(formatScan(report, 1)).toContain("2 more");
-    expect(formatScan(report, 3)).toContain("Matches src/original.ts:1");
+    expect(formatScan(report, 1)).toContain("3 more");
+    expect(formatScan(report, 4)).toContain("Matches src/original.ts:1");
     expect(toSarif(report).runs[0].results).toMatchObject([
       { level: "error" },
+      { level: "warning" },
       { level: "warning" },
       {
         ruleId: "duplicate-block",
@@ -86,6 +92,26 @@ describe("offline scan in a temporary Git repository", () => {
     ]);
   });
 
+  it("separates growth, reductions, and genuinely new work in the report", async () => {
+    await write("original.ts", block);
+    await write("copy.ts", block.split("\n").slice(0, 10).join("\n"));
+    await write("big.ts", "// note\n".repeat(505));
+    await commit();
+    await write("copy.ts", block);
+    await write("big.ts", "// note\n".repeat(501));
+    await write("call.ts", suppression + "run();");
+    const { report } = await scan(cwd, { since: "HEAD", exclude: [] });
+    expect(report).toMatchObject({
+      grew: 1, existing: 1,
+      findings: expect.arrayContaining([
+        expect.objectContaining({ rule: "duplicate-block", previousSize: 10, size: 12 }),
+        expect.objectContaining({ rule: "suppression" }),
+      ]),
+      reduced: [{ rule: "large-file", previousSize: 505, size: 501 }],
+    });
+    expect(formatScan(report, 2)).toContain("1 new  ·  1 grew  ·  1 existing  ·  0 resolved");
+  });
+
   it("applies path and exclusion boundaries to both snapshots, including deletions", async () => {
     await write("src/skip/old.ts", conflict);
     await write("src/old.ts", suppression);
@@ -93,7 +119,7 @@ describe("offline scan in a temporary Git repository", () => {
     await commit();
     await git("rm", "src/old.ts", "src/skip/old.ts", "src2/old.ts");
     await write("src/skip/new.ts", conflict);
-    await write("src/skipper/new.ts", suppression);
+    await write("src/skipper/new.ts", suppression + "fresh();\n");
     await write("src2/new.ts", conflict);
     await write("extra.py", "# noqa");
     const { report } = await scan(cwd, {

@@ -13,7 +13,6 @@ jest.mock("../src/core/step/step-runner", () => ({ executeStepPhase: jest.fn() }
 jest.mock("../src/core/step/validate-step", () => ({ validateStep: jest.fn() }));
 jest.mock("../src/core/step/validate-execute-step", () => ({ validateExecuteStep: jest.fn() }));
 jest.mock("../src/core/quality/quality-gate-runner", () => ({ runStepQualityGate: jest.fn() }));
-jest.mock("../src/cli/tui", () => ({ tui: { logLeft: jest.fn(), logRight: jest.fn() } }));
 
 async function runtime() {
   const config = await loadConfig();

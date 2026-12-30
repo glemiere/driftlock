@@ -11,24 +11,32 @@ type ScanOptions = {
 };
 
 export function plain(text: string) {
-  return text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ");
 }
 
-export function formatScan(report: ScanReport, limit: number): string {
-  const { base, findings, existing, resolved, skipped, skippedInBase, hotspots } = report;
+function scanSummary(report: ScanReport) {
+  const { base, findings, existing, resolved, skipped, skippedInBase, grew = 0 } = report;
   const lines = [
     `Driftlock  ·  ${report.filesScanned} source files${base ? "  ·  compared with " + base.slice(0, 10) : ""}`,
     base
-      ? `${findings.length} new  ·  ${existing} existing  ·  ${resolved.length} resolved`
+      ? `${findings.length - grew} new  ·  ${grew} grew  ·  ${existing} existing  ·  ${resolved.length} resolved`
       : `${findings.length} findings`,
   ];
   if (skipped.length || skippedInBase.length) {
     lines.push(`Skipped ${skipped.length} current and ${skippedInBase.length} base files (large, binary, links or sparse). See --format json.`);
   }
+  if (report.reduced?.length) lines.push(`${report.reduced.length} existing findings reduced in size.`);
+  if (report.unobserved) lines.push(`${report.unobserved} old findings could not be rechecked.`);
+  return lines;
+}
+
+export function formatScan(report: ScanReport, limit: number): string {
+  const { findings, hotspots } = report;
+  const lines = scanSummary(report);
   for (const item of findings.slice(0, limit)) {
     lines.push("", `${item.severity.toUpperCase()}  ${item.rule}  ${plain(item.path)}:${item.line}`,
-      "  " + item.message);
-    if (item.related) lines.push(`  Matches ${plain(item.related.path)}:${item.related.line}`);
+      "  " + plain(item.message) + (item.id ? `  [${item.id}]` : ""));
+    if (item.related) lines.push(`  ${item.rule === "duplicate-block" ? "Matches" : "Related"} ${plain(item.related.path)}:${item.related.line}`);
   }
   if (findings.length > limit) lines.push(`\n${findings.length - limit} more. Use --limit ${findings.length} or --format json.`);
   if (hotspots.length) {

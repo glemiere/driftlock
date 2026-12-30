@@ -20,6 +20,16 @@ describe("source filters", () => {
 });
 
 describe("drift signals", () => {
+  it("uses the same text evidence across source languages, including incomplete files", () => {
+    const paths = ["main.py", "lib.rs", "server.go", "index.js", "service.ts"];
+    const conflict = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> main";
+    const files = paths.map(path => ({ path, text: "(\n" + conflict + "\n" + block(12) }));
+    const signals = detectSignals(files);
+    expect(signals.filter(item => item.rule === "merge-conflict").map(item => item.path)).toEqual(paths);
+    expect(signals.filter(item => item.rule === "duplicate-block").map(item => item.path)).toEqual(paths.slice(1));
+    expect(signals).toHaveLength(2 * paths.length - 1);
+  });
+
   it("identifies complete conflicts with original line numbers, including diff3", () => {
     const text = [
       "=========", "<<<<<<< HEAD", "ours", "||||||| base", "base", "=======", "theirs",
@@ -48,7 +58,10 @@ describe("drift signals", () => {
     expect(signals).toMatchObject(flags.map((_, i) => ({
       rule: "suppression", severity: "medium", line: i + 1,
     })));
-    expect(signals[0].fingerprint).toEqual(scan("\n\n  // @ts-ignore")[0].fingerprint);
+    expect(scan("// @ts-ignore intentional\nrun();")[0].fingerprint)
+      .toEqual(scan("\n\n  // @ts-ignore\n  run();")[0].fingerprint);
+    expect(scan("// @ts-ignore\nrun();")[0].fingerprint)
+      .not.toEqual(scan("// @ts-ignore\nchanged();")[0].fingerprint);
   });
 
   it("reports one large file only after 500 nonblank lines", () => {
@@ -64,6 +77,15 @@ describe("drift signals", () => {
 });
 
 describe("duplicate blocks", () => {
+  it("preserves distinct issue IDs when a diff indexes unchanged copies first", () => {
+    const files = ["a.ts", "b.ts", "original.ts"].map(path => ({ path, text: block(12) }));
+    const ids = (order: number[]) => detectSignals(order.map(i => files[i])).map(item => item.id).sort();
+    const known = ids([0, 1, 2]);
+    expect(new Set(known).size).toBe(2);
+    expect(ids([2, 0, 1])).toEqual(known);
+    expect(ids([1, 2, 0])).toEqual(known);
+  });
+
   it("coalesces long matches and preserves actual line numbers across indentation and comments", () => {
     const source = block(25);
     const copy = source.split("\n").map((line) => `    ${line}\r\n\r\n// reason`).join("\n");

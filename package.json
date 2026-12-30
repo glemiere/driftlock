@@ -10,6 +10,7 @@
     "dist/**",
     "assets/**",
     "docs/evaluation.md",
+    "docs/maintenance.md",
     "config.default.json"
   ],
   "repository": {

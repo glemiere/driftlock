@@ -3,7 +3,6 @@ import { summarizeQualityFailure } from "../src/core/quality/quality-gate";
 import { createQualityStages, runQualityStages } from "../src/core/quality/quality-gate-runner";
 import type { DriftlockConfig } from "../src/core/config-loader";
 
-jest.mock("../src/cli/tui", () => ({ tui: { logLeft: jest.fn(), logRight: jest.fn() } }));
 
 function testStages(timeoutMs = 5000) {
   return createQualityStages({

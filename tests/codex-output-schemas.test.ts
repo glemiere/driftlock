@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@jest/globals";
 
 import planSchema from "../assets/schemas/plan.schema.json";
+import campaignSchema from "../assets/schemas/campaign.schema.json";
 import executeStepSchema from "../assets/schemas/execute-step.schema.json";
 import validatePlanSchema from "../assets/schemas/validate-plan.schema.json";
 import pullRequestSchema from "../assets/schemas/pull-request.schema.json";
@@ -32,6 +33,7 @@ function expectCodexOutputSchema(schema: JsonSchema, name: string) {
 describe("Codex output schemas", () => {
   it("uses closed objects with all fields required at every nesting level", () => {
     expectCodexOutputSchema(planSchema as JsonSchema, "plan.schema.json");
+    expectCodexOutputSchema(campaignSchema as JsonSchema, "campaign.schema.json");
     expectCodexOutputSchema(executeStepSchema as JsonSchema, "execute-step.schema.json");
     expectCodexOutputSchema(validatePlanSchema as JsonSchema, "validate-plan.schema.json");
     expectCodexOutputSchema(pullRequestSchema as JsonSchema, "pull-request.schema.json");

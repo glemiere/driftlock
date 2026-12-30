@@ -1,5 +1,6 @@
 import type { ReasoningEffort } from "../config-loader";
 import { readJsonFile } from "../../utils/fs";
+import { sleep } from "../../utils/sleep";
 import { budgetExhausted, remainingCalls, runJsonTurn, startThread, TurnError } from "./codex-turn";
 
 export type ReviewResult = {
@@ -45,7 +46,7 @@ export async function independentReview(
       /\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|502|503|504)\b/i.test(error.message);
     if (!transient || budgetExhausted() || remainingCalls() <= (options.reserveCalls ?? 0)) throw error;
     options.onInfo?.(`[${label}] transient connection failure. Retrying the read-only review once.`);
-    await new Promise(resolve => setTimeout(resolve, 300));
+    await sleep(300);
     if (budgetExhausted()) throw error;
     try {
       return await review();

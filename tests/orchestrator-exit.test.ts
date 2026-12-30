@@ -1,6 +1,6 @@
 import { proposal, approved } from "./contracts";
 import { jest } from "@jest/globals";
-import { tui } from "../src/cli/tui";
+import { progress } from "../src/core/utils/progress";
 import { loadConfig, type DriftlockConfig } from "../src/core/config-loader";
 import { runAuditLoop } from "../src/core/orchestrator";
 import { buildPlan } from "../src/core/plan/build-plan";
@@ -8,9 +8,10 @@ import { validatePlan } from "../src/core/plan/validate-plan";
 import { commitPlanChanges } from "../src/core/git/git-manager";
 import { executePlanItem } from "../src/core/step/pipeline";
 import { runStepQualityGate } from "../src/core/quality/quality-gate-runner";
+import { OutcomeTracker } from "../src/core/maintenance/outcomes";
 
-jest.mock("../src/cli/tui", () => ({
-  tui: { isExitRequested: jest.fn(), logLeft: jest.fn(), logRight: jest.fn() },
+jest.mock("../src/core/utils/progress", () => ({
+  progress: { stopped: jest.fn(), log: jest.fn(), detail: jest.fn(), start: jest.fn() },
 }));
 jest.mock("../src/core/plan/build-plan", () => ({ buildPlan: jest.fn() }));
 jest.mock("../src/core/plan/validate-plan", () => ({ validatePlan: jest.fn() }));
@@ -31,22 +32,25 @@ beforeEach(async () => {
   config = await loadConfig();
   config.runBaselineQualityGate = false;
   for (const key of ["build", "lint", "test"] as const) config.qualityGate[key].enabled = false;
-  jest.mocked(tui.isExitRequested).mockReturnValue(false);
-  jest.mocked(tui.logLeft).mockReturnValue({
-    withSpinner: () => ({ success: jest.fn(), failure: jest.fn() }),
-  } as unknown as ReturnType<typeof tui.logLeft>);
+  jest.mocked(progress.stopped).mockReturnValue(false);
+  jest.mocked(progress.start).mockReturnValue({ success: jest.fn(), failure: jest.fn() });
   jest.mocked(buildPlan).mockResolvedValue({ plan, thread: null });
   jest.mocked(validatePlan).mockResolvedValue(approved);
   jest.mocked(executePlanItem).mockImplementation(async (item, runtime) => {
+    runtime.scope.approvedBase = "base";
     runtime.scope.approvedTree = "reviewed";
     runtime.remainingSteps -= item.steps.length;
     return true;
+  });
+  jest.spyOn(OutcomeTracker.prototype, "measure").mockResolvedValue({
+    outcome: { introduced: 0, increased: 0, reduced: 0, resolved: 0, remaining: 0, limited: false, objectives: [], productionLineDelta: 0 },
+    committed: () => { },
   });
   jest.mocked(commitPlanChanges).mockResolvedValue(true);
 });
 
 it("records a committed plan before honoring a queued exit", async () => {
-  jest.mocked(tui.isExitRequested).mockReturnValueOnce(false).mockReturnValueOnce(true);
+  jest.mocked(progress.stopped).mockReturnValueOnce(false).mockReturnValueOnce(true);
   const result = await runAuditLoop(["complexity"], config);
   expect(result.exitReason).toBe("user_exit");
   expect(result.committedPlans).toHaveLength(1);

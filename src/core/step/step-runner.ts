@@ -1,6 +1,6 @@
 import { assertPathsInScope } from "../git/git-manager";
 import { captureCandidate } from "../git/candidate";
-import { tui } from "../../cli/tui";
+import { progress } from "../utils/progress";
 import { executePlanStep } from "./execute-plan-step";
 import { captureWorktreeSnapshot, diffWorktreeSnapshots } from "../git/worktree";
 import type { ExecuteStepPhaseArgs, StepPhaseResult } from "../types/orchestrator.types";
@@ -9,7 +9,7 @@ import { evidenceBlock, relativePaths } from "../utils/prompt";
 export async function executeStepPhase(args: ExecuteStepPhaseArgs): Promise<StepPhaseResult> {
   const { auditorName, workingDirectory, stepText, mode, tracker, excludePaths, allowedPaths } = args;
   const abort = (reason: string): StepPhaseResult => {
-    tui.logLeft(`[${auditorName}] ${reason}`, "error");
+    progress.log(`[${auditorName}] ${reason}`, "error");
     return { kind: "abort", reason };
   };
   if (!tracker.recordAttempt()) return abort("Step attempt limit reached.");
@@ -17,8 +17,8 @@ export async function executeStepPhase(args: ExecuteStepPhaseArgs): Promise<Step
   if (!before) return abort("Cannot verify Git status before execution.");
 
   const events = {
-    onEvent: (text: string) => tui.logRight(text),
-    onInfo: (text: string) => tui.logLeft(text),
+    onEvent: (text: string) => progress.detail(text),
+    onInfo: (text: string) => progress.log(text),
   };
   const { result, thread, error } = await executePlanStep({
     ...args, ...events,

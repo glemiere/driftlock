@@ -35,6 +35,21 @@
     }
   },
   "auditors": {
+    "deletion": {
+      "enabled": true,
+      "path": "./assets/auditors/deletion.md",
+      "validators": ["plan"]
+    },
+    "consolidation": {
+      "enabled": true,
+      "path": "./assets/auditors/consolidation.md",
+      "validators": ["plan"]
+    },
+    "verification": {
+      "enabled": true,
+      "path": "./assets/auditors/verification.md",
+      "validators": ["plan"]
+    },
     "complexity": {
       "enabled": true,
       "path": "./assets/auditors/complexity.md",

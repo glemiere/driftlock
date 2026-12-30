@@ -68,7 +68,7 @@ function summarizeStream(text: string): string {
   return tail(plain.length > DEFAULT_TAIL_CHARS ? plain : maybePrettyJson(plain));
 }
 
-function makeSummary(stage: QualityGateResult["lastStage"], result: CommandResult): string {
+export function summarizeQualityFailure(stage: QualityGateResult["lastStage"], result: CommandResult): string {
   const stdout = summarizeStream(result.stdout);
   const stderr = summarizeStream(result.stderr);
   const lines = [`stage=${stage}`, `code=${result.code}`];
@@ -98,10 +98,3 @@ export async function runQualityCommand(
 }
 
 export { runQualityCommand as runBuild, runQualityCommand as runTest, runQualityCommand as runLint };
-
-export function summarizeQualityFailure(
-  stage: QualityGateResult["lastStage"],
-  result: CommandResult
-): string {
-  return makeSummary(stage, result);
-}

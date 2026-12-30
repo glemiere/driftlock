@@ -1,7 +1,7 @@
 import path from "path";
 import { promises as fs } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
-import { tui } from "../../cli/tui";
+import { progress } from "../utils/progress";
 import { redactDiagnostics } from "../utils/prompt";
 import { runQualityCommand, summarizeQualityFailure } from "./quality-gate";
 import type {
@@ -110,7 +110,7 @@ export function createQualityStages(context: QualityStageContext): QualityStage[
   const run = async (name: QualityStageName, cmd = gate[name].run) => {
     const log = (stream: "stdout" | "stderr", chunk: string) => {
       for (const line of stripVTControlCharacters(chunk).split(/\r?\n/)) {
-        if (line) tui.logRight(`[${name}] ${stream}: ${line}`);
+        if (line) progress.detail(`[${name}] ${stream}: ${line}`);
       }
     };
     const result = await runQualityCommand(
@@ -142,13 +142,13 @@ export function createQualityStages(context: QualityStageContext): QualityStage[
     const cmd = buildLintAutoFixCommand(gate.lintAutoFix, touchedFiles);
     if (!cmd) return null;
 
-    tui.logLeft(
+    progress.log(
       `[lint] attempting auto-fix for prettier/prettier on ${touchedFiles.length} file(s).`,
       "warn"
     );
     const fixResult = await run("lint", cmd);
     if (!fixResult.ok) {
-      tui.logLeft("[lint] auto-fix command failed.", "warn");
+      progress.log("[lint] auto-fix command failed.", "warn");
       return fixResult;
     }
 
@@ -207,7 +207,7 @@ export async function runQualityStages(
 
     const detail = await stage.buildFailureDetail(result);
     const additionalContext = formatQualityGateFailure(stage.name, redactDiagnostics(detail));
-    tui.logLeft(`[${auditorName}] ${additionalContext}`, "warn");
+    progress.log(`[${auditorName}] ${additionalContext}`, "warn");
     const log = result.stderr + "\n" + result.stdout;
     const transient = !!result.timedOut || /\b(EAGAIN|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/.test(log);
     const infrastructure = transient || [126, 127].includes(result.code) ||
@@ -262,7 +262,7 @@ export async function runStepQualityGate(args: QualityStageContext & {
 }): Promise<StepQualityGateResult> {
   const { auditorName, stepLabel, config, cwd, onCondenseTestFailure, touchedFiles } = args;
 
-  tui.logLeft(`[${auditorName}] quality gate for ${stepLabel}`, "accent");
+  progress.log(`[${auditorName}] quality gate for ${stepLabel}`, "accent");
   const stages = createQualityStages({ config, cwd, onCondenseTestFailure, touchedFiles,
     verifyCandidate: args.verifyCandidate, targeted: args.targeted });
   const configuredMaxAttempts =
@@ -270,18 +270,18 @@ export async function runStepQualityGate(args: QualityStageContext & {
   const maxAttempts = Math.max(configuredMaxAttempts || 1, 1);
 
   for (let attempt = 1; ; attempt += 1) {
-    tui.logLeft(
+    progress.log(
       `[${auditorName}] quality gate attempt ${attempt}/${maxAttempts} for ${stepLabel}`
     );
 
     const gateResult = await runQualityStages(auditorName, stages);
     if (gateResult.passed) {
-      tui.logLeft(`[${auditorName}] quality gate passed for ${stepLabel}.`, "success");
+      progress.log(`[${auditorName}] quality gate passed for ${stepLabel}.`, "success");
       return { passed: true };
     }
 
     if (!gateResult.transient || attempt >= maxAttempts) return gateResult;
-    tui.logLeft(`[${auditorName}] transient check failure, retrying.`, "warn");
+    progress.log(`[${auditorName}] transient check failure, retrying.`, "warn");
   }
 }
 

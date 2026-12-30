@@ -5,10 +5,10 @@ import type { ScanReport } from "../src/core/scan/scan";
 
 const report: ScanReport = {
   version: 1, head: "abcdef0", base: "2345678", paths: ["src"],
-  filesScanned: 25, skipped: [], skippedInBase: [], existing: 3,
+  filesScanned: 25, skipped: [], skippedInBase: [], existing: 3, grew: 1,
   hotspots: [{ path: "src/0.ts", commits: 4, findings: 1 }],
   findings: Array.from({ length: 21 }, (_, i) => ({
-    path: `src/${i}.ts`, rule: "duplicate-block", severity: "medium",
+    path: `src/${i}.ts`, rule: "duplicate-block", severity: "medium", id: `issue-${i}`,
     related: { path: "lib/a.ts", line: 5 }, line: 12, message: "Repeated code", fingerprint: String(i),
   })),
   resolved: [{
@@ -71,12 +71,20 @@ it("runs offline, limits mounted rows, filters, and copies the visible review br
     Option: ElementStub, navigator: { clipboard: { writeText } },
     window: { clearTimeout() {}, setTimeout() {} },
   });
+  expect(get("headline").textContent).toBe("21 new or growing findings");
+  expect(get("scope").textContent).toContain("20 new  ·  1 grew");
   expect(get("findings").children).toHaveLength(20);
   get("next").onclick();
   expect(get("findings").children).toHaveLength(1);
   get("brief").onclick();
   expect(writeText.mock.calls[0][0]).toContain("src/20.ts");
   expect(writeText.mock.calls[0][0]).not.toContain("src/19.ts");
+  get("search").value = "issue-14";
+  get("search").oninput();
+  expect(get("findings").children).toHaveLength(1);
+  const row = get("findings").children[0] as ElementStub;
+  (row.children[3] as ElementStub).onclick();
+  expect(writeText.mock.calls[1][0]).toBe("issue-14");
   get("search").value = "no match";
   get("search").oninput();
   expect(get("range").textContent).toBe("0 findings");

@@ -29,4 +29,4 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: node dist/cli/index.js scan --since "$BASE" --fail-on medium
+        run: node dist/cli/index.js prevent --since "$BASE"

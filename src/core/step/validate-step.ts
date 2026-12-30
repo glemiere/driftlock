@@ -14,6 +14,7 @@ export type ValidateStepOptions = ReviewOptions & {
   candidate: Candidate;
   failure?: string;
   targetedCheckPassed?: boolean;
+  reproducedFailure?: string;
   previousSteps?: StepDescription[];
   validatorPath: string;
   coreContext?: string | null;
@@ -30,6 +31,7 @@ export async function validateStep(options: ValidateStepOptions, label = "step-v
     step: options.stepDescription,
     failure: options.failure || undefined,
     targetedCheckPassed: options.targetedCheckPassed,
+    reproducedFailure: options.reproducedFailure,
     executorReport: options.executorResult,
     git: options.candidate,
     existing,
