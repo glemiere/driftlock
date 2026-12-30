@@ -266,9 +266,15 @@ async function ensurePullRequestToolingAvailable(config: DriftlockConfig): Promi
 
 // Resolve each layer before merging so a repository file cannot accidentally
 // shadow a bundled prompt. Arrays (including excludes) replace the defaults.
-function resolvePaths(layer: RawConfigObject, cwd: string): void {
+function prepareLayer(layer: RawConfigObject, cwd: string, projectModel?: unknown): void {
   const resolveAsset = (asset: unknown) => {
     if (!isPlainObject(asset)) return;
+    // A project-wide model (including "auto") replaces bundled specialist
+    // choices. The project's own stage overrides are merged afterward.
+    if (projectModel && asset.model) {
+      delete asset.model;
+      delete asset.reasoning;
+    }
     for (const key of ["path", "schema", "fixRegressionPath"]) {
       const value = asset[key];
       if (typeof value === "string") asset[key] = resolveUserConfigPath(cwd, value);
@@ -296,12 +302,12 @@ export async function loadConfig(options: {
   pullRequest?: boolean;
 } = {}): Promise<DriftlockConfig> {
   const defaults: RawConfigObject = structuredClone(defaultConfigJson);
-  resolvePaths(defaults, PACKAGE_ROOT);
   const raw = await readUserConfigFile(getUserConfigPath());
+  prepareLayer(defaults, PACKAGE_ROOT, isPlainObject(raw) ? raw.model : undefined);
   if (raw !== undefined) {
     validateAgainstSchema(raw, configSchemaJson, { allowPartial: true, schemaName: "User config" });
     if (!isPlainObject(raw)) throw new Error("User config must be an object.");
-    resolvePaths(raw, process.cwd());
+    prepareLayer(raw, process.cwd());
     merge(defaults, raw);
   }
 

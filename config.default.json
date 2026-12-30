@@ -1,6 +1,6 @@
 {
   "$schema": "./assets/schemas/config.schema.json",
-  "model": "auto",
+  "model": "gpt-6.2-sol",
   "reasoning": "medium",
   "qualityGate": {
     "timeoutMs": 1200000,
@@ -14,7 +14,6 @@
     "quality": {
       "enabled": false,
       "path": "./assets/baselines/quality.md",
-      "reasoning": "low",
       "maxAttempts": 3
     }
   },
@@ -30,7 +29,8 @@
     "formatter": {
       "path": "./assets/formatters/pull-request.md",
       "schema": "./assets/schemas/pull-request.schema.json",
-      "reasoning": "low"
+      "model": "gpt-6-luna",
+      "reasoning": "high"
     }
   },
   "auditors": {
@@ -71,11 +71,13 @@
     },
     "reliability": {
       "enabled": true,
+      "model": "gpt-6.3-astra",
       "path": "./assets/auditors/reliability.md",
       "validators": ["plan"]
     },
     "security": {
       "enabled": true,
+      "model": "gpt-6.3-astra",
       "path": "./assets/auditors/security.md",
       "validators": ["plan"]
     }
@@ -87,7 +89,8 @@
     },
     "execute-step": {
       "path": "./assets/validators/execute-step.md",
-      "reasoning": "low"
+      "model": "gpt-6-luna",
+      "reasoning": "high"
     },
     "step": {
       "path": "./assets/validators/step.md",
@@ -97,14 +100,12 @@
   "formatters": {
     "plan": {
       "path": "./assets/formatters/plan.md",
-      "schema": "./assets/schemas/plan.schema.json",
-      "reasoning": "low"
+      "schema": "./assets/schemas/plan.schema.json"
     },
     "executeStep": {
       "path": "./assets/formatters/execute-step.md",
       "schema": "./assets/schemas/execute-step.schema.json",
-      "fixRegressionPath": "./assets/formatters/execute-step-regression.md",
-      "reasoning": "medium"
+      "fixRegressionPath": "./assets/formatters/execute-step-regression.md"
     }
   },
   "exclude": []

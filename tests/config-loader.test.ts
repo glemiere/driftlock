@@ -2,6 +2,10 @@ import { describe, expect, it, afterEach, beforeEach, jest } from "@jest/globals
 import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
+import {
+  resolveAuditorModel, resolveExecuteStepModel, resolvePullRequestModel,
+  resolveValidatorModel, resolveValidatorReasoning,
+} from "../src/core/utils/model-resolver";
 
 jest.mock("../src/core/utils/run-commands", () => ({
   runCommand: jest.fn(),
@@ -62,7 +66,7 @@ describe("config-loader", () => {
     expect(path.isAbsolute(config.pullRequest.formatter.schema)).toBe(true);
     expect(config.pullRequest.enabled).toBe(false);
     expect(config.baselines?.quality?.enabled).toBe(false);
-    expect(config.model).toBe("auto");
+    expect(config.model).toBe("gpt-6.2-sol");
     expect(config.qualityGate.timeoutMs).toBe(1200000);
     expect(typeof config.pullRequest.formatter.reasoning).toBe("string");
     expect(typeof config.maxPlanRetries).toBe("number");
@@ -74,6 +78,22 @@ describe("config-loader", () => {
     if (config.baselines?.quality?.enabled) {
       expect(path.isAbsolute(config.baselines.quality.path)).toBe(true);
     }
+  });
+
+  it.each(["auto", "project-model"])("honors a global %s override unless the project pins a stage", async model => {
+    await withTempDir(async dir => {
+      await fs.writeFile(path.join(dir, "driftlock.config.json"), JSON.stringify({
+        model, reasoning: "medium", validators: { plan: { model: "custom-validator" } },
+      }));
+      process.chdir(dir);
+      const config = await loadConfig();
+      expect(resolveAuditorModel(config, "security")).toBe(model);
+      expect(resolveExecuteStepModel(config, "reliability", "fix_regression")).toBe(model);
+      expect(resolveValidatorModel(config, "security", "execute-step")).toBe(model);
+      expect(resolveValidatorReasoning(config, "security", "execute-step")).toBe("medium");
+      expect(resolveValidatorModel(config, "security", "plan")).toBe("custom-validator");
+      expect(resolvePullRequestModel(config)).toBe(model);
+    });
   });
 
   it("loads successfully when driftlock.config.json is a copy of config.default.json", async () => {
